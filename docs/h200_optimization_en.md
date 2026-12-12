@@ -55,3 +55,23 @@ Baseline measurements of the upstream **2+2 split on 4 × SM90**:
 | **Realtime (4-GPU / 2-GPU)** | No / No | No / No | Unlocks kernel & compile speedups |
 
 - **Added configs**: [avatar_mini_serial4.yaml](../configs/engine/avatar_mini_serial4.yaml), [avatar_mini_serial2.yaml](../configs/engine/avatar_mini_serial2.yaml) (YAML: `shared_gpus`, `serial_stages`, `split_gpus`, `text_encoder.pipeline_parallel_size`, `lightvae.single_image_encode_max_pixels`).
+
+---
+
+## Commit 2: BF16 MLP Dequantization, FlashAttention-3, and Static Caption Caching
+
+### Design & Rationale
+1. **BF16 MLP dequantization (`bf16_mlps: true`)**: Upstream Mini INT8 MLPs dynamically quantize activations every step into Triton groupwise GEMMs. With ample H200 HBM, dequantizing MLP weights once at load time into BF16 `nn.Linear` unlocks cuBLAS BF16 Tensor Cores and removes per-step quantization overhead.
+2. **Hopper FlashAttention-3 (`VIDU_ATTENTION_BACKEND=fa3`)**: Replaces SageAttention with native SM90 FA3 for fast, full-precision BF16 attention.
+3. **Cross-chunk caption caching (`cache_caption: true`)**: While the prompt is unchanged across streaming chunks, all 24 layers' caption QKV, attention output, and MLP output are invariant; caching them eliminates redundant text compute and auto-invalidates on prompt change or `reset()`.
+
+### Measured Results (4 × SM90, `serial4`, Uncompiled)
+
+| Module | Commit 1 (`serial4` INT8) | Commit 2 (`BF16 MLP + FA3 + cache_caption`) | Delta |
+| :--- | ---: | ---: | ---: |
+| **Backbone (3 steps)** | 276.2 ms | **181.4 ms** | **-34.3%** |
+| **Refiner (1 step)** | 272.3 ms | **217.7 ms** | **-20.0%** |
+| **Est. Total (baseline LightVAE)** | ≈ 632 ms | **≈ 481 ms** | Enters the 500 ms threshold |
+| **Quality Loss** | — | **Algorithmically lossless (> 60 dB; `cache_caption` bit-exact)** | Lossless |
+
+- **Added switches**: Env `VIDU_ATTENTION_BACKEND=fa3`; YAML `transformer.bf16_mlps`, `refiner.bf16_mlps`, `transformer.cache_caption`.

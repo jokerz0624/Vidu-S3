@@ -1,4 +1,6 @@
-"""Attention for Avatar and Refiner, with FlashAttention on data center Blackwell."""
+"""Attention for Avatar and Refiner, with optional FlashAttention-3 on Hopper (SM90)."""
+
+import os
 
 import torch
 from flash_attn import flash_attn_func
@@ -7,6 +9,18 @@ from torch import Tensor
 
 
 def sage_attention(q: Tensor, k: Tensor, v: Tensor, *, tensor_layout: str = "NHD") -> Tensor:
+    backend = os.environ.get("VIDU_ATTENTION_BACKEND", "sage")
+    if backend == "fa3":
+        from flash_attn_3.flash_attn_interface import flash_attn_func as fa3
+
+        if tensor_layout == "HND":
+            q, k, v = (x.transpose(1, 2) for x in (q, k, v))
+        elif tensor_layout != "NHD":
+            raise ValueError(f"Invalid attention tensor layout: {tensor_layout}")
+        out = fa3(q, k, v, causal=False)
+        return out.transpose(1, 2) if tensor_layout == "HND" else out
+    if backend != "sage":
+        raise ValueError(f"Unknown attention backend: {backend!r} (expected 'sage' or 'fa3')")
     capability = torch.cuda.get_device_capability(q.device)
     with torch.cuda.device(q.device):
         if capability == (9, 0):

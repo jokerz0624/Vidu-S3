@@ -63,6 +63,8 @@ class ViduS3DenseBackbone(nn.Module):
         i0_renoise_t: float | None = 0.0,
         sink_clean: bool | None = None,
         cp_group: dist.ProcessGroup | None = None,
+        bf16_mlps: bool = False,
+        cache_caption: bool = False,
     ) -> None:
         super().__init__()
         if task not in ("avatar", "editing"):
@@ -79,6 +81,8 @@ class ViduS3DenseBackbone(nn.Module):
             raise ValueError(f"Mini gemm_backend must be 'int8' or 'bf16', got {gemm_backend!r}")
         self.task, self.gemm_backend = task, gemm_backend
         self.editing_graph: EditingGraph | None = None
+        self.cache_caption = bool(cache_caption)
+        self._caption_cache_prompt = None
         self.device = torch.device("cuda", device) if isinstance(device, int) else torch.device(device or "cuda")
         if dtype != torch.bfloat16 and not (isinstance(dtype, str) and dtype.lower() == "bf16"):
             raise ValueError("Mini requires BF16 activations")
@@ -168,6 +172,12 @@ class ViduS3DenseBackbone(nn.Module):
             self.final_layer.precompute_adaln(embeddings)
         self.timestep_embed = None
         self.to(device=self.device).eval().requires_grad_(False)
+        if bf16_mlps:
+            from ..modules.inference_optimization import use_bf16_mlps
+
+            count = use_bf16_mlps(self)
+            torch.cuda.empty_cache()
+            print(f"{self.KIND}: converted {count} MLP projections to dequantized BF16", flush=True)
         self.reset()
 
     @classmethod
@@ -231,18 +241,9 @@ class ViduS3DenseBackbone(nn.Module):
             0, history_audio, head_dim // 4, self.device, mode="exp2", interpolation=self.rope_interpolate_factor,
         )
 
-        caption_counts = sequence_counts(len(caption), self.cp_group)
-        caption_tokens = self.c_embed(split_sequence(caption, self.cp_group))
-        audio_tokens = self.a_embed(split_sequence(audio, self.cp_group))
-        reference_tokens = self.patch_embed(split_sequence(torch.cat(refs), self.cp_group)) if refs else None
-        conditions, new_audio = [], []
-        for i, block in enumerate(self.vidu_blocks):
-            caption_tokens, audio_tokens, reference_tokens, condition, raw_audio = block.prepare_conditions(
-                caption_tokens, audio_tokens, reference_tokens,
-                [part.audio[i] for part in cache], audio_rope, audio_history_rope, ref_rope, reference_ids, caption_counts,
-            )
-            conditions.append(condition)
-            new_audio.append(raw_audio)
+        conditions, new_audio = self.prepare_conditions(
+            caption, audio, refs, cache, audio_rope, audio_history_rope, ref_rope, reference_ids,
+        )
 
         if prefill:
             head_tokens = head[0, :, 0].flatten(1).T
@@ -281,6 +282,29 @@ class ViduS3DenseBackbone(nn.Module):
         video = gather_sequence(video, sequence_counts(frames * height * width, self.cp_group), self.cp_group)
         video = video.reshape(frames, height, width, channels).permute(3, 0, 1, 2).unsqueeze(0).contiguous()
         return ViduS3BackboneOutput(video, dac.T.unsqueeze(0).contiguous())
+
+    def prepare_conditions(
+        self, caption, audio, refs, cache, audio_rope, audio_history_rope, ref_rope, reference_ids,
+    ):
+        if self.cache_caption and caption is not self._caption_cache_prompt:
+            for block in self.vidu_blocks:
+                block.cache_caption = block.self_attention.cache_caption = True
+                block._cached_caption_output = None
+                block.self_attention._cached_caption = None
+            self._caption_cache_prompt = caption
+        caption_counts = sequence_counts(len(caption), self.cp_group)
+        caption_tokens = self.c_embed(split_sequence(caption, self.cp_group))
+        audio_tokens = self.a_embed(split_sequence(audio, self.cp_group))
+        reference_tokens = self.patch_embed(split_sequence(torch.cat(refs), self.cp_group)) if refs else None
+        conditions, new_audio = [], []
+        for i, block in enumerate(self.vidu_blocks):
+            caption_tokens, audio_tokens, reference_tokens, condition, raw_audio = block.prepare_conditions(
+                caption_tokens, audio_tokens, reference_tokens,
+                [part.audio[i] for part in cache], audio_rope, audio_history_rope, ref_rope, reference_ids, caption_counts,
+            )
+            conditions.append(condition)
+            new_audio.append(raw_audio)
+        return conditions, new_audio
 
     def infer_editing(self, request: ViduS3EditingBackboneRequest) -> ViduS3BackboneOutput:
         prefill = request.mode == "prefill"
@@ -433,6 +457,11 @@ class ViduS3DenseBackbone(nn.Module):
         return entry.output.clone(), current
 
     def reset(self) -> None:
+        self._caption_cache_prompt = None
+        if self.vidu_blocks is not None:
+            for block in self.vidu_blocks:
+                block._cached_caption_output = None
+                block.self_attention._cached_caption = None
         self.cache: tuple[ChunkKV, ...] = ()
         self.pending_i0_video_kv: list[KV] | None = None
         self.editing_cache: tuple[list[KV], ...] = ()

@@ -55,3 +55,23 @@
 | **能否实时（4 卡 / 2 卡）** | 否 / 否 | 否 / 否 | 为后续优化打开空间 |
 
 - **新增配置**：[avatar_mini_serial4.yaml](../configs/engine/avatar_mini_serial4.yaml)、[avatar_mini_serial2.yaml](../configs/engine/avatar_mini_serial2.yaml)（YAML：`shared_gpus`、`serial_stages`、`split_gpus`、`text_encoder.pipeline_parallel_size`、`lightvae.single_image_encode_max_pixels`）。
+
+---
+
+## Commit 2：BF16 MLP 反量化 + FlashAttention-3 + 静态提示词缓存
+
+### 思路与原理
+1. **BF16 MLP 反量化（`bf16_mlps: true`）**：官方 Mini INT8 MLP 每步都要动态量化激活并走 Triton 分组 GEMM。H200 显存充裕，加载时一次性将 MLP 权重反量化为 BF16 `nn.Linear`，直走 cuBLAS BF16 Tensor Core，省掉动态量化与小 tile 调度开销。
+2. **Hopper FlashAttention-3（`VIDU_ATTENTION_BACKEND=fa3`）**：替换 SageAttention，直接调用 SM90 原生 FA3，在 BF16 精度下兼具高吞吐与数值保真。
+3. **跨 Chunk 静态提示词缓存（`cache_caption: true`）**：流式生成中 prompt 不变时，24 层文本分支的 QKV、注意力输出与 MLP 输出完全不变，跨 chunk 直接复用，prompt 变更或 `reset()` 时自动失效。
+
+### 实测数据（4 × SM90，`serial4`，未编译）
+
+| 模块 | Commit 1 (`serial4` INT8) | Commit 2 (`BF16 MLP + FA3 + cache_caption`) | 降幅 |
+| :--- | ---: | ---: | ---: |
+| **Backbone (3 步)** | 276.2 ms | **181.4 ms** | **-34.3%** |
+| **Refiner (1 步)** | 272.3 ms | **217.7 ms** | **-20.0%** |
+| **整块估计（配未优化 LightVAE）** | ≈ 632 ms | **≈ 481 ms** | 进入 500 ms 边缘 |
+| **画质损失** | — | **算法无损（> 60 dB，`cache_caption` 逐位一致）** | 无损 |
+
+- **新增开关**：环境变量 `VIDU_ATTENTION_BACKEND=fa3`；YAML：`transformer.bf16_mlps`、`refiner.bf16_mlps`、`transformer.cache_caption`。

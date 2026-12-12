@@ -49,6 +49,7 @@ class ViduS3DenseRefiner(nn.Module):
         gemm_backend: str | None = None,
         task: str = "avatar",
         cp_group: dist.ProcessGroup | None = None,
+        bf16_mlps: bool = False,
     ) -> None:
         super().__init__()
         if task not in ("avatar", "editing"):
@@ -110,6 +111,12 @@ class ViduS3DenseRefiner(nn.Module):
             self.final_layer.precompute_adaln(embeddings)
         self.timestep_embed = None
         self.to(device=self.device).eval().requires_grad_(False)
+        if bf16_mlps:
+            from ..modules.inference_optimization import use_bf16_mlps
+
+            count = use_bf16_mlps(self)
+            torch.cuda.empty_cache()
+            print(f"{self.KIND}: converted {count} MLP projections to dequantized BF16", flush=True)
         self.forward_graphs: dict[bool, RefinerGraph] = {}
         self.graph_geometry: torch.Size | None = None
         self.graph_capture_stream: torch.cuda.Stream | None = None

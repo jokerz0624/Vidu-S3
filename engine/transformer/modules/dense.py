@@ -108,13 +108,19 @@ class DenseAttention(nn.Module):
     def prepare_conditions(self, caption, audio, reference, history, audio_rope, history_rope,
                            ref_rope, reference_ids, caption_counts):
         shape = (self.heads, 3, self.head_dim)
-        cqkv = sequence_to_heads(self.c_qkv(caption).unflatten(-1, shape), caption_counts, self.cp_group)
-        cq, ck, cv = cqkv.unbind(-2)
-        cq, ck, cv = self.c_q_layernorm(cq), self.c_k_layernorm(ck), cv.contiguous()
-        caption_out = None
-        if self.c_proj is not None:
-            out = sage_attention(cq[None], ck[None], cv[None])[0]
-            caption_out = self.c_proj(heads_to_sequence(out, caption_counts, self.cp_group).flatten(1))
+        cached = getattr(self, "_cached_caption", None) if getattr(self, "cache_caption", False) else None
+        if cached is None:
+            cqkv = sequence_to_heads(self.c_qkv(caption).unflatten(-1, shape), caption_counts, self.cp_group)
+            cq, ck, cv = cqkv.unbind(-2)
+            cq, ck, cv = self.c_q_layernorm(cq), self.c_k_layernorm(ck), cv.contiguous()
+            caption_out = None
+            if self.c_proj is not None:
+                out = sage_attention(cq[None], ck[None], cv[None])[0]
+                caption_out = self.c_proj(heads_to_sequence(out, caption_counts, self.cp_group).flatten(1))
+            if getattr(self, "cache_caption", False):
+                self._cached_caption = (caption_out, ck, cv)
+        else:
+            caption_out, ck, cv = cached
 
         audio_counts = sequence_counts(audio_rope.cos.shape[0], self.cp_group)
         aqkv = sequence_to_heads(self.a_qkv(audio).unflatten(-1, shape), audio_counts, self.cp_group)
@@ -278,9 +284,16 @@ class DenseBlock(nn.Module):
             self.norm(caption) * cs, self.norm(audio) * aas, reference_input,
             history, audio_rope, history_rope, ref_rope, reference_ids, caption_counts,
         )
-        if self.c_mlp is not None:
-            caption = caption + self.norm(cx) * cg
-            caption = caption + self.norm(self.c_mlp(self.norm(caption) * cms)) * cmg
+        retain_caption = getattr(self, "cache_caption", False)
+        cached_caption = getattr(self, "_cached_caption_output", None) if retain_caption else None
+        if cached_caption is not None:
+            caption = cached_caption
+        else:
+            if self.c_mlp is not None:
+                caption = caption + self.norm(cx) * cg
+                caption = caption + self.norm(self.c_mlp(self.norm(caption) * cms)) * cmg
+            if retain_caption:
+                self._cached_caption_output = caption
         audio = audio + self.norm(ax) * ag
         audio = audio + self.norm(self.a_mlp(self.norm(audio) * ams)) * amg
         if reference is not None:
