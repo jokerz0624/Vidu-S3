@@ -75,3 +75,27 @@
 | **画质损失** | — | **算法无损（> 60 dB，`cache_caption` 逐位一致）** | 无损 |
 
 - **新增开关**：环境变量 `VIDU_ATTENTION_BACKEND=fa3`；YAML：`transformer.bf16_mlps`、`refiner.bf16_mlps`、`transformer.cache_caption`。
+
+---
+
+## Commit 3：`LightVAE` 流式解码加速（时间批处理 + `channels_last_3d` + `torch.compile`）——【首次达成 4 卡 BF16 实时】
+
+> [!IMPORTANT]
+> **里程碑：首次跨过 4 卡实时门槛（Mini BF16 + LightVAE）**  
+> 端到端稳态均值 **`461.6 ms`**（P90 `467.8 ms`，84/84 块严格 `< 500 ms`，余量 `+38.4 ms`），在不引入 FP8 量化的前提下首次在 4 张 H200 上实现稳定实时流式推理。
+
+### 思路与原理
+- 原版 `decode_streaming_chunk` 在稳态块（3 个 latent 时间步）仍用 Python 循环逐帧调用 3 次解码器。
+- 新增 `lightvae.optimization: compile_temporal_channels_last`，合并三项优化：① 稳态 3 个时间步一次性批处理送入解码器，减少 3× 调度与缓存读写；② 所有 `Conv3d` 权重预转为 `channels_last_3d`（NDHWC）并启用 cuDNN benchmark；③ 使用 `torch.compile(mode="default")` 融合算子。
+
+### 实测数据（4 × SM90）
+
+| 阶段 / 配置 | 耗时（均值 / P90） | 相对原版 LightVAE 降幅 | 说明 |
+| :--- | ---: | ---: | :--- |
+| 单模块：原版 `LightVAE` (`baseline`) | 55.05 / 54.94 ms | 基线 | — |
+| 单模块：`temporal_channels_last` | 41.15 / 41.69 ms | -25.2% | 去 Python 循环 + NHWC |
+| 单模块：**`compile_temporal_channels_last`** | **34.66 / 34.51 ms** | **-37.0%** | 再叠加 Inductor 融合 |
+| **端到端（4 卡 BF16 + LightVAE，未编 DiT）** | **461.6 / 467.8 ms** | **84/84 块 < 500 ms** | VAE 36.1 ms，单卡净峰值 **62.0 GiB** |
+
+- **画质损失**：相对未编译 LightVAE PSNR **62.74 dB**（算法无损）。
+- **新增开关**：YAML `lightvae.optimization: baseline | temporal_channels_last | compile_temporal_channels_last`。

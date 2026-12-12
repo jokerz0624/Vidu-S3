@@ -859,6 +859,10 @@ class WanVAE_(nn.Module):
         else:
             z_chunk = z_chunk / scale[1] + scale[0]
         x = self.conv2(z_chunk)
+        if getattr(self, "stream_temporal_batch", False) and not self._stream_first_frame:
+            self._conv_idx = [0]
+            output = self.decoder(x, feat_cache=self._feat_map, feat_idx=self._conv_idx, first_chunk=False)
+            return unpatchify(output, patch_size=2)
         chunk_outs = []
         for i in range(x.shape[2]):
             self._conv_idx = [0]

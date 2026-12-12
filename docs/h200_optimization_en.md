@@ -75,3 +75,27 @@ Baseline measurements of the upstream **2+2 split on 4 × SM90**:
 | **Quality Loss** | — | **Algorithmically lossless (> 60 dB; `cache_caption` bit-exact)** | Lossless |
 
 - **Added switches**: Env `VIDU_ATTENTION_BACKEND=fa3`; YAML `transformer.bf16_mlps`, `refiner.bf16_mlps`, `transformer.cache_caption`.
+
+---
+
+## Commit 3: `LightVAE` Streaming Decode Acceleration (`temporal_channels_last` + `torch.compile`) — [First 4-GPU BF16 Realtime]
+
+> [!IMPORTANT]
+> **Milestone: First 4-GPU Realtime Configuration (Mini BF16 + LightVAE)**  
+> End-to-end steady chunk latency reaches **`461.6 ms`** mean (`467.8 ms` P90, 84/84 chunks strictly `< 500 ms`, `+38.4 ms` headroom) — achieving stable 4-GPU realtime without FP8 quantization.
+
+### Design & Rationale
+- Upstream `decode_streaming_chunk` loops over the 3 steady temporal latent steps one by one in Python.
+- `lightvae.optimization: compile_temporal_channels_last` combines three clean wins: (1) batch all 3 steady temporal steps into one `decoder(...)` call; (2) pre-convert `Conv3d` weights to `channels_last_3d` (NDHWC) with cuDNN benchmark; (3) fuse elementwise/norm ops via `torch.compile(mode="default")`.
+
+### Measured Results (4 × SM90)
+
+| Scope / Mode | Latency (Mean / P90) | vs Baseline LightVAE | Notes |
+| :--- | ---: | ---: | :--- |
+| Isolated: baseline `LightVAE` | 55.05 / 54.94 ms | Baseline | — |
+| Isolated: `temporal_channels_last` | 41.15 / 41.69 ms | -25.2% | Temporal batch + NHWC |
+| Isolated: **`compile_temporal_channels_last`** | **34.66 / 34.51 ms** | **-37.0%** | + Inductor fusion |
+| **End-to-end (4-GPU BF16 + LightVAE, uncompiled DiT)** | **461.6 / 467.8 ms** | **84/84 < 500 ms** | VAE 36.1 ms, net peak **62.0 GiB**/GPU |
+
+- **Quality**: **62.74 dB** PSNR vs uncompiled LightVAE (algorithmically lossless).
+- **Added switch**: YAML `lightvae.optimization: baseline | temporal_channels_last | compile_temporal_channels_last`.

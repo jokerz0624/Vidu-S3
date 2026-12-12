@@ -87,6 +87,7 @@ def _run(args, cfg: dict, device: torch.device) -> None:
         decoder_only=False,
         dtype=light["dtype"],
         parallel=True,
+        optimization=light.get("optimization", "baseline"),
         single_frame_conv2d=light.get("single_frame_conv2d", False),
         single_image_encode_max_pixels=light.get("single_image_encode_max_pixels"),
     )

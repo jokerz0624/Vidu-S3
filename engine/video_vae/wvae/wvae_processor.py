@@ -14,6 +14,13 @@ from .light_wan2_2 import LightWan2_2_VAE
 from .wan2_2 import Wan2_2_VAE
 
 
+_LIGHT_VAE_OPTIMIZATIONS = (
+    "baseline",
+    "temporal_channels_last",
+    "compile_temporal_channels_last",
+)
+
+
 def resolve_wvae_torch_dtype(dtype) -> torch.dtype:
     if isinstance(dtype, torch.dtype):
         return dtype
@@ -48,6 +55,7 @@ class WVAEProcessor:
         dtype=None,
         single_frame_conv2d: bool = False,
         single_image_encode_max_pixels: int | None = None,
+        optimization: str = "baseline",
     ) -> None:
         self.modelPath = Path(modelPath)
         self.encoder_only = encoder_only
@@ -59,6 +67,12 @@ class WVAEProcessor:
         self.dtype = resolve_wvae_torch_dtype(dtype if dtype is not None else "fp16")
         self.single_frame_conv2d = bool(single_frame_conv2d)
         self.single_image_encode_max_pixels = single_image_encode_max_pixels
+        if use_light_decoder:
+            if optimization not in _LIGHT_VAE_OPTIMIZATIONS:
+                raise ValueError(f"Unsupported LightVAE optimization: {optimization!r}")
+        elif optimization != "baseline":
+            raise ValueError(f"Unsupported Wan2.2 VAE optimization: {optimization!r}")
+        self.optimization = optimization
         if self.use_light_decoder:
             if encoder_only:
                 raise ValueError("use_light_decoder needs encoder_only=False")
@@ -106,6 +120,17 @@ class WVAEProcessor:
             dist.init_process_group(backend="nccl", device_id=torch.device(local_rank))
         self.device = f"cuda:{int(os.environ.get('LOCAL_RANK', dist.get_rank()))}"
         self.model = self._build_model(self.dtype, torch.device(self.device), self.parallel)
+        if self.optimization != "baseline":
+            model = self.model.model
+            decoder = model.decoder
+            torch.backends.cudnn.benchmark = True
+            torch.backends.cudnn.benchmark_limit = 10
+            for module in decoder.modules():
+                if isinstance(module, torch.nn.Conv3d):
+                    module.weight.data = module.weight.data.contiguous(memory_format=torch.channels_last_3d)
+            model.stream_temporal_batch = True
+            if self.optimization == "compile_temporal_channels_last":
+                decoder.forward = torch.compile(decoder.forward, mode="default")
 
     def sleep(self) -> None:
         start = time.time()
