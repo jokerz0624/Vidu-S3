@@ -50,6 +50,7 @@ class ViduS3DenseRefiner(nn.Module):
         task: str = "avatar",
         cp_group: dist.ProcessGroup | None = None,
         bf16_mlps: bool = False,
+        fp8_video: bool = False,
         compile_model: bool = False,
         compile_mode: str = "max-autotune-no-cudagraphs",
     ) -> None:
@@ -119,6 +120,10 @@ class ViduS3DenseRefiner(nn.Module):
             count = use_bf16_mlps(self)
             torch.cuda.empty_cache()
             print(f"{self.KIND}: converted {count} MLP projections to dequantized BF16", flush=True)
+        if fp8_video:
+            from ..modules.inference_optimization import use_fp8_video_projections
+
+            use_fp8_video_projections(self)
         self._compiled_forward = None
         if compile_model:
             self._compiled_forward = torch.compile(

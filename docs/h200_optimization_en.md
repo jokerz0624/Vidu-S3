@@ -126,3 +126,26 @@ Baseline measurements of the upstream **2+2 split on 4 × SM90**:
 
 - **Quality**: Algorithmically lossless (full BF16 computation preserved).
 - **Added switches**: YAML `transformer.compile_model`, `refiner.compile_model`, `compile_mode`; Env `VIDU_COMPILE_CACHE`, `VIDU_COMPILE_ARTIFACT_DIR`, `NCCL_GRAPH_REGISTER`.
+
+---
+
+## Commit 5: Native FP8 Video Projections for Avatar Mini — [First 2-GPU Realtime]
+
+> [!IMPORTANT]
+> **Milestone: First 2-GPU Realtime Configuration (Mini FP8 + LightVAE)**  
+> - **2-GPU `serial2` realtime**: **`467.8 ms`** mean (`472.7 ms` P90, 168/168 chunks `< 500 ms`, **1.07× realtime**) — only **2 × H200** needed;  
+> - **4-GPU `serial4` ultra-low latency**: drops to **`292.1 ms`** mean (`296.1 ms` P90, **1.71× realtime**, **`+207.9 ms`** headroom), creating ample budget to restore the full Wan2.2 VAE.
+
+### Design & Rationale
+- Enable native Hopper SM90 E4M3 FP8 Tensor Cores (`FP8VideoLinear`) with **per-output-channel weight scales + Triton per-token activation quantization → BF16 output**.
+- **Selective quantization for fidelity**: Convert only video MLP and video self-attention `x_qkv`/`x_proj`, leaving audio, text, and modulation layers untouched to avoid the quality degradation of blanket FP8.
+
+### Measured Results (SM90, Mini FP8 + FA3 + Compile + LightVAE)
+
+| Layout | Backbone | Refiner | LightVAE | Other | Total Mean / P90 | < 500 ms | Realtime | Net Peak/GPU |
+| :--- | ---: | ---: | ---: | ---: | ---: | :---: | ---: | ---: |
+| **4-GPU `serial4`** | 128.9 ms | 98.5 ms | 36.7 ms | 28.1 ms | **292.1 / 296.1 ms** | 84/84 | **1.71×** | 61.6 GiB |
+| **2-GPU `serial2`** | 193.6 ms | 185.0 ms | 60.3 ms | 28.9 ms | **467.8 / 472.7 ms** | 168/168 | **1.07×** | 62.6 GiB |
+
+- **Quality**: Against BF16 (both decoded with full Wan2.2 VAE, 145 frames), selective FP8 achieves **38.61 dB PSNR / 0.9828 SSIM** with sharp fine details.
+- **Added configs**: [avatar_mini_serial4_fp8.yaml](../configs/engine/avatar_mini_serial4_fp8.yaml), [avatar_mini_serial2_fp8.yaml](../configs/engine/avatar_mini_serial2_fp8.yaml) (YAML: `transformer.fp8_video`, `refiner.fp8_video`).

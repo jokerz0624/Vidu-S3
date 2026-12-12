@@ -126,3 +126,26 @@
 
 - **画质损失**：算法无损，保留 BF16 计算精度。
 - **新增开关**：YAML `transformer.compile_model` / `refiner.compile_model` / `compile_mode`；环境变量 `VIDU_COMPILE_CACHE`、`VIDU_COMPILE_ARTIFACT_DIR`、`NCCL_GRAPH_REGISTER`。
+
+---
+
+## Commit 5：Avatar Mini 原生 FP8 视频投影——【首次达成 2 卡实时】
+
+> [!IMPORTANT]
+> **里程碑：首次跨过 2 卡实时门槛（Mini FP8 + LightVAE）**  
+> - **2 卡 `serial2` 实时**：端到端 **`467.8 ms`**（P90 `472.7 ms`，168/168 块 `< 500 ms`，**1.07× 实时**），仅需 2 张 H200 即可稳定实时推理；  
+> - **4 卡 `serial4` 极致低延迟**：端到端压至 **`292.1 ms`**（P90 `296.1 ms`，**1.71× 实时**，余量 **`+207.9 ms`**），为恢复原版全容量 Wan2.2 VAE 腾出充足预算。
+
+### 思路与原理
+- 在 Hopper SM90 上启用原生 E4M3 FP8 Tensor Core（`FP8VideoLinear`），采用 **按输出通道权重量化 + Triton 按 token 激活量化 → BF16 输出**。
+- **选择性量化保画质**：仅转换视频分支的 MLP 与自注意力 `x_qkv`、`x_proj`；音频、文本与调制层保持原精度，避免全量 FP8 导致的明显画质退化。
+
+### 实测数据（SM90，Mini FP8 + FA3 + 编译 + LightVAE）
+
+| 布局 | Backbone | Refiner | LightVAE | Other | 整块均值 / P90 | 达标块数 | 实时倍率 | 单卡净峰值 |
+| :--- | ---: | ---: | ---: | ---: | ---: | :---: | ---: | ---: |
+| **4 卡 `serial4`** | 128.9 ms | 98.5 ms | 36.7 ms | 28.1 ms | **292.1 / 296.1 ms** | 84/84 | **1.71×** | 61.6 GiB |
+| **2 卡 `serial2`** | 193.6 ms | 185.0 ms | 60.3 ms | 28.9 ms | **467.8 / 472.7 ms** | 168/168 | **1.07×** | 62.6 GiB |
+
+- **画质损失**：同用原版 Wan2.2 解码器对比 BF16（145 帧），平均 **PSNR 38.61 dB、SSIM 0.9828**，人物发丝与衣物质感保持锐利。
+- **新增配置**：[avatar_mini_serial4_fp8.yaml](../configs/engine/avatar_mini_serial4_fp8.yaml)、[avatar_mini_serial2_fp8.yaml](../configs/engine/avatar_mini_serial2_fp8.yaml)（YAML：`transformer.fp8_video`、`refiner.fp8_video`）。

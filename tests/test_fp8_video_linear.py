@@ -1,0 +1,73 @@
+"""Check FP8 projection selection and weight conversion on CPU."""
+
+import torch
+from torch import nn
+
+from engine.transformer.modules.inference_optimization import (
+    FP8VideoLinear,
+    use_fp8_video_projections,
+)
+from engine.transformer.modules.quantized import Int8Linear
+from engine.transformer.modules.refiner import RefinerAttention
+
+
+def _block():
+    block = nn.Module()
+    block.x_mlp = nn.Sequential(nn.Linear(64, 4), nn.Linear(4, 64))
+    block.a_mlp = nn.Sequential(nn.Linear(64, 4))
+    block.c_mlp = nn.Sequential(nn.Linear(64, 4))
+    block.modulation = nn.Linear(64, 4)
+    block.self_attention = nn.Module()
+    for branch in ("x", "a", "c"):
+        setattr(block.self_attention, f"{branch}_qkv", Int8Linear(64, 192))
+        setattr(block.self_attention, f"{branch}_proj", nn.Linear(64, 64))
+    block.self_attention.x_qkv.weight.fill_(2)
+    block.self_attention.x_qkv.weight_scale.fill_(0.25)
+    return block
+
+
+def test_mini_quantizes_only_video_projections():
+    model = nn.Sequential(_block())
+    expected = {"0.x_mlp.0", "0.x_mlp.1", "0.self_attention.x_qkv", "0.self_attention.x_proj"}
+    original = dict(model.named_modules())
+    assert use_fp8_video_projections(model) == len(expected)
+    for name, module in model.named_modules():
+        if name in expected:
+            assert isinstance(module, FP8VideoLinear)
+        else:
+            assert module is original[name]
+    projection = model[0].self_attention.x_qkv
+    reconstructed = projection.fp8_weight.float() * projection.fp8_scale
+    torch.testing.assert_close(reconstructed, torch.full((192, 64), 0.5))
+    assert use_fp8_video_projections(model) == 0
+
+
+def test_fp8_cpu_weight_construction():
+    weight = torch.tensor([[3.0, -1.5, 0.0], [0.0, 0.0, 0.0]], requires_grad=True)
+    bias = torch.tensor([1.0, -2.0], requires_grad=True)
+    module = FP8VideoLinear(weight, bias)
+    assert module.fp8_weight.dtype == torch.float8_e4m3fn
+    assert module.fp8_scale.dtype == torch.float32
+    assert module.fp8_scale.shape == (2, 1)
+    assert torch.all(module.fp8_scale > 0)
+    torch.testing.assert_close(module.fp8_weight.float() * module.fp8_scale, weight.detach())
+    torch.testing.assert_close(module.bias, bias.detach().bfloat16())
+    assert not list(module.parameters())
+    assert all(not buffer.requires_grad for buffer in module.buffers())
+
+
+def test_refiner_fp8_projections_use_sequence_layout(monkeypatch):
+    attention = RefinerAttention(64, 1, avatar=False, quantized=True, quantized_cp_rank=0)
+    attention.x_qkv = FP8VideoLinear(torch.ones(192, 64))
+    attention.x_proj = FP8VideoLinear(torch.ones(64, 64))
+
+    def forward(module, inputs):
+        weight = module.fp8_weight.float() * module.fp8_scale
+        return torch.nn.functional.linear(inputs, weight)
+
+    monkeypatch.setattr(FP8VideoLinear, "forward", forward)
+    x = torch.ones(2, 3, 64)
+    qkv = attention.project_qkv(x, attention.x_qkv, (3,))
+    assert qkv.shape == (3, 1, 2, 3, 64)
+    out = attention.project_output(qkv[..., 0, :], attention.x_proj, (3,))
+    torch.testing.assert_close(out, torch.full_like(x, 64 * 64))

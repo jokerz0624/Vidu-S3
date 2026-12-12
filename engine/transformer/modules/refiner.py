@@ -12,6 +12,7 @@ from ..triton_ops.refiner_affine import refiner_affine
 from ..triton_ops.refiner_swiglu import refiner_swiglu
 from ..triton_ops.rope import apply_rotary
 from .attention import sage_attention
+from .inference_optimization import FP8VideoLinear
 from .layers import GatedMLP
 from .quantized import Int8Linear
 
@@ -44,9 +45,12 @@ class RefinerAttention(nn.Module):
             self.a_proj = linear(hidden, hidden, bias=False, dtype=torch.bfloat16)
             self.a_q_layernorm, self.a_k_layernorm = RMSNorm(self.head_dim), RMSNorm(self.head_dim)
 
-    def project_qkv(self, value: Tensor, projection: Int8Linear | nn.Linear, counts: tuple[int, ...]) -> Tensor:
+    def project_qkv(
+        self, value: Tensor, projection: Int8Linear | nn.Linear | FP8VideoLinear,
+        counts: tuple[int, ...],
+    ) -> Tensor:
         rank = self.quantized_cp_rank
-        if rank is not None:
+        if rank is not None and not isinstance(projection, FP8VideoLinear):
             from ..triton_ops.int8 import int8_linear_prequantized, int8_quantize_groups
 
             batch = value.shape[0]
@@ -66,10 +70,13 @@ class RefinerAttention(nn.Module):
         qkv = projection(value).unflatten(-1, (self.heads, 3, self.head_dim)).permute(1, 2, 0, 3, 4)
         return sequence_to_heads(qkv, counts, self.cp_group)
 
-    def project_output(self, value: Tensor, projection: Int8Linear | nn.Linear, counts: tuple[int, ...]) -> Tensor:
+    def project_output(
+        self, value: Tensor, projection: Int8Linear | nn.Linear | FP8VideoLinear,
+        counts: tuple[int, ...],
+    ) -> Tensor:
         rank, size = self.quantized_cp_rank, len(counts)
         band = self.heads // size * self.head_dim
-        if rank is None or band % 64:
+        if rank is None or band % 64 or isinstance(projection, FP8VideoLinear):
             # A G64 group that crosses head bands must be quantized after reassembly.
             return projection(heads_to_sequence(value, counts, self.cp_group).permute(2, 0, 1, 3).flatten(2))
 
