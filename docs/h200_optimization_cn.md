@@ -149,3 +149,24 @@
 
 - **画质损失**：同用原版 Wan2.2 解码器对比 BF16（145 帧），平均 **PSNR 38.61 dB、SSIM 0.9828**，人物发丝与衣物质感保持锐利。
 - **新增配置**：[avatar_mini_serial4_fp8.yaml](../configs/engine/avatar_mini_serial4_fp8.yaml)、[avatar_mini_serial2_fp8.yaml](../configs/engine/avatar_mini_serial2_fp8.yaml)（YAML：`transformer.fp8_video`、`refiner.fp8_video`）。
+
+---
+
+## Commit 6：Avatar Pro 原生 FP8 MoE 与稳态块级编译——【首次达成 Pro 4 卡实时】
+
+> [!IMPORTANT]
+> **里程碑：首次跨过 Avatar Pro（29 层 MoE）4 卡实时门槛**  
+> 4 卡 `serial4` 端到端 **`471.3 ms`**（P90 `475.4 ms`，168/168 块 `< 500 ms`，**1.06× 实时**，余量 `+28.7 ms`），让大模型 Pro 版本首次在 4 张 H200 上实现稳定实时推理。
+
+### 思路与原理
+- 基于官方 Pro BF16 权重（29 层、256 专家 MoE），将视频注意力、共享 MLP 及 MoE 专家矩阵转为原生 E4M3 FP8（`FP8GroupedVideoLinear`，按专家和输出通道缩放，Triton 分组 FP8 GEMM 保持原路由顺序）；路由器、音频与文本路径保持原精度。
+- 滚动窗口与条件缓存稳定后，按 Transformer 块开启稳态编译，兼顾编译速度与算子融合收益。
+
+### 实测数据（4 × SM90，`serial4`，Pro FP8 + FA3 + 块级编译 + LightVAE）
+
+| 模块 | Backbone (MoE) | Refiner | LightVAE | Other | 整块均值 / P90 | 达标块数 | 实时倍率 | 单卡净峰值 |
+| :--- | ---: | ---: | ---: | ---: | ---: | :---: | ---: | ---: |
+| **4 卡 Pro FP8** | **305.3 ms** | 98.7 ms | 39.1 ms | 28.3 ms | **471.3 / 475.4 ms** | **168/168** | **1.06×** | **67.0 GiB** |
+
+- *(Pro 仅支持 1 卡或 4 卡 TP，2 卡实时面向 Mini。)*
+- **新增配置**：[avatar_pro_serial4_fp8.yaml](../configs/engine/avatar_pro_serial4_fp8.yaml)（YAML：`transformer.gemm_backend: bf16` + `transformer.fp8_video: true` + `transformer.compile_model: true`）。

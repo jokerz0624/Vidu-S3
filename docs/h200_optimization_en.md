@@ -149,3 +149,24 @@ Baseline measurements of the upstream **2+2 split on 4 × SM90**:
 
 - **Quality**: Against BF16 (both decoded with full Wan2.2 VAE, 145 frames), selective FP8 achieves **38.61 dB PSNR / 0.9828 SSIM** with sharp fine details.
 - **Added configs**: [avatar_mini_serial4_fp8.yaml](../configs/engine/avatar_mini_serial4_fp8.yaml), [avatar_mini_serial2_fp8.yaml](../configs/engine/avatar_mini_serial2_fp8.yaml) (YAML: `transformer.fp8_video`, `refiner.fp8_video`).
+
+---
+
+## Commit 6: Native FP8 MoE Projections & Steady Block Compilation for Avatar Pro — [First 4-GPU Pro Realtime]
+
+> [!IMPORTANT]
+> **Milestone: First 4-GPU Realtime Configuration for Avatar Pro (29-Layer MoE)**  
+> 4-GPU `serial4` reaches **`471.3 ms`** mean (`475.4 ms` P90, 168/168 chunks `< 500 ms`, **1.06× realtime**, `+28.7 ms` headroom), bringing the flagship MoE backbone into stable 4-GPU realtime.
+
+### Design & Rationale
+- From the official Pro BF16 checkpoint (29 layers, 256-expert MoE), convert video attention, shared video MLPs, and MoE expert weights to native E4M3 FP8 (`FP8GroupedVideoLinear`, per-expert per-channel scales, Triton grouped FP8 GEMM preserving exact routing order); keep router, audio, and text layers at original precision.
+- Enable per-block compilation once the rolling window and condition caches stabilize.
+
+### Measured Results (4 × SM90, `serial4`, Pro FP8 + FA3 + Block Compile + LightVAE)
+
+| Profile | Backbone (MoE) | Refiner | LightVAE | Other | Total Mean / P90 | < 500 ms | Realtime | Net Peak/GPU |
+| :--- | ---: | ---: | ---: | ---: | ---: | :---: | ---: | ---: |
+| **4-GPU Pro FP8** | **305.3 ms** | 98.7 ms | 39.1 ms | 28.3 ms | **471.3 / 475.4 ms** | **168/168** | **1.06×** | **67.0 GiB** |
+
+- *(Pro supports 1-GPU or TP4; 2-GPU realtime targets Mini.)*
+- **Added config**: [avatar_pro_serial4_fp8.yaml](../configs/engine/avatar_pro_serial4_fp8.yaml) (YAML: `transformer.gemm_backend: bf16` + `transformer.fp8_video: true` + `transformer.compile_model: true`).

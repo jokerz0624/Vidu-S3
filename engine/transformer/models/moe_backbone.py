@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import math
 from collections.abc import Sequence
+from contextlib import nullcontext
 from pathlib import Path
 from typing import NamedTuple
 
@@ -69,6 +70,9 @@ class ViduS3MoEBackbone(nn.Module):
         i0_renoise_t: float | None = 0.0,
         sink_clean: bool | None = None,
         tp_group: dist.ProcessGroup | None = None,
+        fp8_video: bool = False,
+        compile_model: bool = False,
+        compile_mode: str = "max-autotune-no-cudagraphs",
     ) -> None:
         super().__init__()
         if task not in ("avatar", "editing"):
@@ -78,6 +82,10 @@ class ViduS3MoEBackbone(nn.Module):
             raise ValueError(f"Pro gemm_backend must be 'w4a8' or 'bf16', got {gemm_backend!r}")
         if dtype != torch.bfloat16 and not (isinstance(dtype, str) and dtype.lower() == "bf16"):
             raise ValueError("Pro requires BF16 activations")
+        if fp8_video and gemm_backend != "bf16":
+            raise ValueError("Pro FP8 conversion requires the original BF16 checkpoint")
+        if compile_model and not avatar:
+            raise ValueError("Pro block compilation requires the Avatar task")
         self.task, self.gemm_backend, self.dtype = task, gemm_backend, torch.bfloat16
         self.device = torch.device("cuda", device) if isinstance(device, int) else torch.device(device or "cuda")
         self.editing_graph: EditingGraph | None = None
@@ -157,8 +165,21 @@ class ViduS3MoEBackbone(nn.Module):
                 block.precompute_adaln(embeddings)
             self.final_layer.precompute_adaln(embeddings)
         self.timestep_embed = None
+        if fp8_video:
+            from ..modules.inference_optimization import use_pro_fp8_video_projections
+
+            use_pro_fp8_video_projections(self)
         self.to(device=self.device).eval().requires_grad_(False)
+        self._compiled_avatar_block = None
+        if compile_model:
+            self._compiled_avatar_block = torch.compile(
+                self.run_avatar_block, mode=compile_mode, dynamic=False,
+            )
         self.reset()
+
+    @staticmethod
+    def run_avatar_block(block, *args, **kwargs):
+        return block.avatar(*args, **kwargs)
 
     @classmethod
     def from_config(cls, config: dict, task: str = "avatar") -> ViduS3MoEBackbone:
@@ -382,15 +403,31 @@ class ViduS3MoEBackbone(nn.Module):
                     tuple(math.prod(shape) for shape in reference_grids),
                     len(prompt),
                 )
-                for i, (block, history) in enumerate(zip(self.vidu_blocks, self.history)):
-                    x, audio, refs, caption, current = block.avatar(
-                        x, audio, refs, caption, step, pos, history,
-                        caption_kv=None if caption_kv is None else caption_kv[i], caption_pending=caption_pending,
-                        reference_kv=None if reference_kv is None else reference_kv[i],
-                        reference_pending=reference_pending,
+                run_block = self.run_avatar_block
+                compile_limits = nullcontext()
+                if (
+                    self._compiled_avatar_block is not None
+                    and past_frames == self.cache_frames
+                    and caption_kv is not None
+                    and reference_pending is None
+                ):
+                    run_block = self._compiled_avatar_block
+                    # Different layers and timestep tables need distinct guards.
+                    dynamo = torch._dynamo.config
+                    compile_limits = dynamo.patch(
+                        recompile_limit=max(dynamo.recompile_limit, 128),
+                        accumulated_recompile_limit=max(dynamo.accumulated_recompile_limit, 512),
                     )
-                    if save_kv:
-                        pending.append((*history, current))
+                with compile_limits:
+                    for i, (block, history) in enumerate(zip(self.vidu_blocks, self.history)):
+                        x, audio, refs, caption, current = run_block(
+                            block, x, audio, refs, caption, step, pos, history,
+                            caption_kv=None if caption_kv is None else caption_kv[i], caption_pending=caption_pending,
+                            reference_kv=None if reference_kv is None else reference_kv[i],
+                            reference_pending=reference_pending,
+                        )
+                        if save_kv:
+                            pending.append((*history, current))
                 if save_kv:
                     total, start, keep = past_frames + frames, 0, []
                     for i, count in enumerate((*cached_frames, frames)):

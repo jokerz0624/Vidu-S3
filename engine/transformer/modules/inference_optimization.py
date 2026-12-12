@@ -89,3 +89,48 @@ def use_fp8_video_projections(model: nn.Module) -> int:
         setattr(model.get_submodule(parent), child, FP8VideoLinear(weight, module.bias))
         converted += 1
     return converted
+
+
+class FP8GroupedVideoLinear(nn.Module):
+    """Store E4M3 expert weights with a scale per expert and output channel."""
+
+    def __init__(self, weight: Tensor):
+        super().__init__()
+        weight = weight.detach()
+        experts, _, channels = weight.shape
+        quantized = torch.empty_like(weight, dtype=torch.float8_e4m3fn, memory_format=torch.contiguous_format)
+        scales = torch.empty((experts, channels), dtype=torch.float32, device=weight.device)
+        # Convert one expert at a time to bound the temporary FP32 allocation.
+        for expert, source in enumerate(weight):
+            values = source.float()
+            scale = values.abs().amax(dim=0).clamp_min(1e-8) / 448.0
+            quantized[expert].copy_((values / scale).clamp(-448.0, 448.0).to(torch.float8_e4m3fn))
+            scales[expert].copy_(scale)
+        self.register_buffer("fp8_weight", quantized)
+        self.register_buffer("fp8_scale", scales)
+
+    def forward(self, x: Tensor, routing, *, gather: bool = False) -> Tensor:
+        from ..triton_ops.fp8_moe import grouped_fp8_linear
+
+        return grouped_fp8_linear(x, self.fp8_weight, self.fp8_scale, routing, gather=gather)
+
+
+def use_pro_fp8_video_projections(model: nn.Module) -> dict[str, int]:
+    """Quantize Pro's BF16 video projections and experts, retaining BF16 routers."""
+    from .moe import GroupedBF16Linear
+
+    counts = {"linear": 0, "expert": 0}
+    for name, module in tuple(model.named_modules()):
+        if not _is_video_projection(name) or "router" in name.split("."):
+            continue
+        if isinstance(module, GroupedBF16Linear):
+            replacement = FP8GroupedVideoLinear(module.weight)
+            counts["expert"] += 1
+        elif isinstance(module, nn.Linear):
+            replacement = FP8VideoLinear(module.weight, module.bias)
+            counts["linear"] += 1
+        else:
+            continue
+        parent, _, child = name.rpartition(".")
+        setattr(model.get_submodule(parent), child, replacement)
+    return counts

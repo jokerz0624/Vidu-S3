@@ -4,9 +4,12 @@ import torch
 from torch import nn
 
 from engine.transformer.modules.inference_optimization import (
+    FP8GroupedVideoLinear,
     FP8VideoLinear,
     use_fp8_video_projections,
+    use_pro_fp8_video_projections,
 )
+from engine.transformer.modules.moe import GroupedBF16Linear
 from engine.transformer.modules.quantized import Int8Linear
 from engine.transformer.modules.refiner import RefinerAttention
 
@@ -71,3 +74,28 @@ def test_refiner_fp8_projections_use_sequence_layout(monkeypatch):
     assert qkv.shape == (3, 1, 2, 3, 64)
     out = attention.project_output(qkv[..., 0, :], attention.x_proj, (3,))
     torch.testing.assert_close(out, torch.full_like(x, 64 * 64))
+
+
+def test_pro_quantizes_video_experts_and_preserves_routing():
+    block = _block()
+    block.self_attention.x_qkv = nn.Linear(64, 192)
+    block.x_mlp.experts = GroupedBF16Linear(2, 4, 3)
+    block.x_mlp.router = nn.Sequential(nn.Linear(4, 2))
+    block.a_mlp.experts = GroupedBF16Linear(2, 4, 3)
+    with torch.no_grad():
+        block.x_mlp.experts.weight.fill_(2)
+    model = nn.Sequential(block)
+    original = dict(model.named_modules())
+    assert use_pro_fp8_video_projections(model) == {"linear": 4, "expert": 1}
+    dense = {"0.x_mlp.0", "0.x_mlp.1", "0.self_attention.x_qkv", "0.self_attention.x_proj"}
+    for name, module in model.named_modules():
+        if name == "0.x_mlp.experts":
+            assert isinstance(module, FP8GroupedVideoLinear)
+        elif name in dense:
+            assert isinstance(module, FP8VideoLinear)
+        else:
+            assert module is original[name]
+    experts = block.x_mlp.experts
+    assert experts.fp8_scale.shape == (2, 3)
+    restored = experts.fp8_weight.float() * experts.fp8_scale[:, None, :]
+    torch.testing.assert_close(restored, torch.full((2, 4, 3), 2.0))

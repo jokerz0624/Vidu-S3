@@ -378,7 +378,7 @@ class MoEAttention(nn.Module):
         )
 
     def gather_video_qkv_input(self, x: Tensor, counts: tuple[int, ...]) -> tuple[Tensor, Tensor | None]:
-        if self.tp_group is None or isinstance(self.x_qkv, nn.Linear):
+        if self.tp_group is None or not isinstance(self.x_qkv, W4A8Linear):
             return gather_sequence(x, counts, self.tp_group), None
 
         from ..triton_ops.qkv_gather import gather_quantized_rows
