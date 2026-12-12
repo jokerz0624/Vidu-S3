@@ -68,14 +68,15 @@ class T5GemmaTextEncoder:
 
     Args:
         path: Local directory or Hugging Face repo id.
-        device: A CUDA device, or four CUDA indices to select the PP4 stages explicitly.
+        device: A CUDA device, or CUDA indices to select pipeline stages explicitly.
         dtype: ``"bf16"``, ``"fp16"``, ``"fp32"`` or a ``torch.dtype``.
         max_length: Maximum number of text tokens.
         attn_implementation: Transformers attention backend, e.g. ``"sdpa"``.
         subfolder: Component sub-directory in a multi-component model repo.
         compile: Wrap the encoder with ``torch.compile``.
         tensor_parallel: Use the T5Gemma TP plan in the active CUDA process group.
-        pipeline_parallel: Split the encoder into four contiguous CUDA stages.
+        pipeline_parallel: Split the encoder into contiguous CUDA stages.
+        pipeline_parallel_size: Number of pipeline stages (2 or 4, default 4).
     """
 
     # Model placement uses threads that do not inherit the caller's inference mode.
@@ -92,24 +93,27 @@ class T5GemmaTextEncoder:
         compile: bool = False,
         tensor_parallel: bool = False,
         pipeline_parallel: bool = False,
+        pipeline_parallel_size: int = 4,
     ) -> None:
         if tensor_parallel and pipeline_parallel:
             raise ValueError("Choose one T5Gemma parallel mode")
         pipeline_devices = ()
         if pipeline_parallel:
+            if type(pipeline_parallel_size) is not int or pipeline_parallel_size not in (2, 4):
+                raise ValueError("T5Gemma pipeline_parallel_size must be 2 or 4")
             if isinstance(device, (list, tuple)):
                 device_indices = device
             else:
                 anchor = torch.device("cuda", device) if isinstance(device, int) else torch.device(device)
                 if anchor.type != "cuda":
-                    raise ValueError("T5Gemma PP4 requires CUDA devices")
+                    raise ValueError("T5Gemma pipeline parallelism requires CUDA devices")
                 first = anchor.index or 0
-                device_indices = range(first, first + 4)
+                device_indices = range(first, first + pipeline_parallel_size)
             visible = torch.cuda.device_count()
-            if (len(device_indices) != 4
+            if (len(device_indices) != pipeline_parallel_size
                     or any(type(index) is not int or not 0 <= index < visible for index in device_indices)
-                    or len(set(device_indices)) != 4):
-                raise ValueError("T5Gemma PP4 requires four distinct visible CUDA devices")
+                    or len(set(device_indices)) != pipeline_parallel_size):
+                raise ValueError(f"T5Gemma PP{pipeline_parallel_size} requires distinct visible CUDA devices")
             pipeline_devices = tuple(torch.device("cuda", index) for index in device_indices)
             self.device = pipeline_devices[0]
         else:

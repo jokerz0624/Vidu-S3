@@ -34,3 +34,24 @@ Baseline measurements of the upstream **2+2 split on 4 × SM90**:
 | **Base-B** | `split2x2` (2+2) | INT8 | Full Wan2.2 | 443.5 ms | **542.0 ms** | ~250.0 ms | **> 792 ms** | ~38 GiB | No |
 
 > **Core bottleneck**: 2-GPU Refiner alone takes **542.0 ms**, already exceeding the 500 ms realtime budget — making realtime impossible even with pipeline overlap. Meanwhile, 140 GiB H200 HBM is largely underutilized; the true bottleneck is per-stage compute parallelism.
+
+---
+
+## Commit 1: 4-GPU & 2-GPU Shared Serial Layouts (`split2x2` → `serial4` / `serial2`)
+
+### Design & Rationale
+- A single 140 GiB H200 easily holds Backbone + Refiner + VAE + T5Gemma simultaneously, removing the memory constraint that forced 2+2 splitting.
+- Switch to **shared serial execution (`shared_gpus: true`, `serial_stages: true`)**: Backbone and Refiner share all 4 GPUs (`serial4`) or 2 GPUs (`serial2`) and run strictly serially per chunk (`Backbone → CUDA sync + Gloo barrier → Refiner → VAE → feedback encode`), eliminating cross-stage contention.
+- Scale cleanly down to 2-GPU `serial2`: add T5Gemma PP2 (`pipeline_parallel_size: 2`), replace hardcoded 4-GPU assumptions in `front.py`, and add configurable `single_image_encode_max_pixels` (with OOM-safe tiled fallback) in `Wan2_2_VAE` so 2-GPU feedback encoding stays on the fast direct path.
+
+### Measured Results (4 × SM90, Upstream INT8 Checkpoint)
+
+| Metric | Base-A (`split2x2`) | Commit 1 (`serial4`) | Delta |
+| :--- | ---: | ---: | ---: |
+| **Backbone (3 steps)** | 443.5 ms | **276.2 ms** | **-37.7%** |
+| **Refiner (1 step)** | 542.0 ms | **272.3 ms** | **-49.8%** |
+| **Est. Total (LightVAE / Wan2.2)** | > 542 / > 792 ms | ≈ 632 / ≈ 827 ms | Breaks the 542 ms Refiner wall |
+| **Quality Loss** | — | **0 (mathematically equivalent)** | Lossless |
+| **Realtime (4-GPU / 2-GPU)** | No / No | No / No | Unlocks kernel & compile speedups |
+
+- **Added configs**: [avatar_mini_serial4.yaml](../configs/engine/avatar_mini_serial4.yaml), [avatar_mini_serial2.yaml](../configs/engine/avatar_mini_serial2.yaml) (YAML: `shared_gpus`, `serial_stages`, `split_gpus`, `text_encoder.pipeline_parallel_size`, `lightvae.single_image_encode_max_pixels`).

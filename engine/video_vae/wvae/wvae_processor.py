@@ -47,6 +47,7 @@ class WVAEProcessor:
         decoder_only: bool | None = None,
         dtype=None,
         single_frame_conv2d: bool = False,
+        single_image_encode_max_pixels: int | None = None,
     ) -> None:
         self.modelPath = Path(modelPath)
         self.encoder_only = encoder_only
@@ -57,6 +58,7 @@ class WVAEProcessor:
         self.decoder_only = (not encoder_only) if decoder_only is None else decoder_only
         self.dtype = resolve_wvae_torch_dtype(dtype if dtype is not None else "fp16")
         self.single_frame_conv2d = bool(single_frame_conv2d)
+        self.single_image_encode_max_pixels = single_image_encode_max_pixels
         if self.use_light_decoder:
             if encoder_only:
                 raise ValueError("use_light_decoder needs encoder_only=False")
@@ -81,6 +83,7 @@ class WVAEProcessor:
                 use_2d_split=False,
                 use_tiling=True,
                 single_frame_conv2d=self.single_frame_conv2d,
+                single_image_encode_max_pixels=self.single_image_encode_max_pixels,
             ).to(dev)
         return Wan2_2_VAE(
             vae_path=str(self.modelPath),
@@ -91,6 +94,7 @@ class WVAEProcessor:
             use_2d_split=False,
             use_tiling=True,
             single_frame_conv2d=self.single_frame_conv2d,
+            single_image_encode_max_pixels=self.single_image_encode_max_pixels,
         ).to(dev)
 
     def initialize(self, dtype=None) -> None:

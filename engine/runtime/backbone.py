@@ -300,6 +300,9 @@ def _run(args, cfg: dict, device: torch.device) -> None:
                     resolution=resolution, seed=seed, references=reference_latents,
                     cache_references=True,
                 ))
+                if cfg.get("serial_stages", False):
+                    torch.cuda.synchronize(device)
+                    dist.barrier(group=command_group)
                 if rank_zero:
                     video = output.video_latent
                     if head is not None:
@@ -314,7 +317,7 @@ def _run(args, cfg: dict, device: torch.device) -> None:
                         "queue_revision": queue_revision,
                     })
                     inflight += 1
-                    if inflight == SLOTS:
+                    if inflight == SLOTS or cfg.get("serial_stages", False):
                         acknowledge_chunk()
                 head = None
                 chunk_index += 1

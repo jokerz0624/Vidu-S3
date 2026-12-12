@@ -1024,6 +1024,7 @@ class Wan2_2_VAE(BaseVaeModule):
         tile_sample_stride_width: int = 192,
         encoder_only: bool = False,
         single_frame_conv2d: bool = False,
+        single_image_encode_max_pixels: int | None = None,
         **kwargs,
     ):
         super().__init__()
@@ -1035,6 +1036,12 @@ class Wan2_2_VAE(BaseVaeModule):
         self.use_2d_split = use_2d_split
         self.use_tiling = use_tiling
         self.single_frame_conv2d = bool(single_frame_conv2d)
+        if single_image_encode_max_pixels is None:
+            single_image_encode_max_pixels = _IMAGE_CHUNK_MAX_PIXELS
+        if type(single_image_encode_max_pixels) is not int or single_image_encode_max_pixels <= 0:
+            raise ValueError("single_image_encode_max_pixels must be a positive integer")
+        self.single_image_encode_max_pixels = single_image_encode_max_pixels
+        self._single_image_direct_oom_shapes = set()
         self.decode_halo = int(kwargs.get("decode_halo", 4))
         self.encode_halo = int(kwargs.get("encode_halo", 4))
 
@@ -1519,6 +1526,28 @@ class Wan2_2_VAE(BaseVaeModule):
     def latent_strides(self) -> tuple[int, int, int]:
         return (4, 16, 16)
 
+    def _encode_spatial_chunk(self, video_chunk, *, single_image: bool):
+        shape = tuple(video_chunk.shape[-2:])
+        direct = (
+            single_image
+            and shape[0] * shape[1] <= self.single_image_encode_max_pixels
+            and shape not in self._single_image_direct_oom_shapes
+        )
+        if direct:
+            try:
+                return self.model.encode(video_chunk, self.scale)
+            except torch.OutOfMemoryError:
+                if not self.use_tiling:
+                    raise
+                self._single_image_direct_oom_shapes.add(shape)
+                logging.warning("Single-image direct encode OOM for %s; falling back to tiled encode", shape)
+            self.model.clear_encoder_cache()
+            if video_chunk.is_cuda:
+                torch.cuda.empty_cache()
+        if self.use_tiling:
+            return self._tiled_encode(video_chunk)
+        return self.model.encode(video_chunk, self.scale)
+
     def encode_dist(self, video, world_size, cur_rank, split_dim):
         """
         1D split encode for v2.2 VAE.
@@ -1557,13 +1586,10 @@ class Wan2_2_VAE(BaseVaeModule):
             else:
                 video_chunk = video[:, :, :, :, start_idx:end_idx].contiguous()
 
-        if (getattr(self.model, '_single_image_encode', False) and video.shape[2] == 1
-                and video_chunk.shape[-2] * video_chunk.shape[-1] <= _IMAGE_CHUNK_MAX_PIXELS):
-            encoded_chunk = self.model.encode(video_chunk, self.scale)
-        elif self.use_tiling:
-            encoded_chunk = self._tiled_encode(video_chunk)
-        else:
-            encoded_chunk = self.model.encode(video_chunk, self.scale)
+        encoded_chunk = self._encode_spatial_chunk(
+            video_chunk,
+            single_image=getattr(self.model, "_single_image_encode", False) and video.shape[2] == 1,
+        )
 
         if cur_rank == 0:
             if split_dim == 3:
@@ -1622,13 +1648,10 @@ class Wan2_2_VAE(BaseVaeModule):
             w_end = (cur_rank_w + 1) * video_chunk_w + video_padding_w
 
         video_chunk = video[:, :, :, h_start:h_end, w_start:w_end].contiguous()
-        if (getattr(self.model, '_single_image_encode', False) and video.shape[2] == 1
-                and video_chunk.shape[-2] * video_chunk.shape[-1] <= _IMAGE_CHUNK_MAX_PIXELS):
-            encoded_chunk = self.model.encode(video_chunk, self.scale)
-        elif self.use_tiling:
-            encoded_chunk = self._tiled_encode(video_chunk)
-        else:
-            encoded_chunk = self.model.encode(video_chunk, self.scale)
+        encoded_chunk = self._encode_spatial_chunk(
+            video_chunk,
+            single_image=getattr(self.model, "_single_image_encode", False) and video.shape[2] == 1,
+        )
 
         if cur_rank_h == 0:
             encoded_h_start = 0

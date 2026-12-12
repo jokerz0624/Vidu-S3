@@ -87,6 +87,8 @@ def _run(args, cfg: dict, device: torch.device) -> None:
         decoder_only=False,
         dtype=light["dtype"],
         parallel=True,
+        single_frame_conv2d=light.get("single_frame_conv2d", False),
+        single_image_encode_max_pixels=light.get("single_image_encode_max_pixels"),
     )
     vae.initialize()
     options = dict(cfg["refiner"], role="refiner", device=device, cp_group=dist.group.WORLD)
@@ -95,7 +97,7 @@ def _run(args, cfg: dict, device: torch.device) -> None:
         text = T5GemmaTextEncoder.from_config(dict(cfg["text_encoder"], device=str(device)))
         text.encode("A person faces the camera.")
         text.encode("A person faces the camera. " * 64)
-        for gpu in range(4) if pipeline_text else (device,):
+        for gpu in range(dist.get_world_size()) if pipeline_text else (device,):
             torch.cuda.synchronize(gpu)
 
     dist.barrier(group=command_group)
@@ -108,7 +110,7 @@ def _run(args, cfg: dict, device: torch.device) -> None:
             text_server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
             text_server.bind(args.text_socket)
             text_server.listen(1)
-            mode = "PP4" if pipeline_text else "TP4"
+            mode = f"{'PP' if pipeline_text else 'TP'}{dist.get_world_size()}"
             print(f"Avatar T5Gemma {mode} ready on the refiner GPUs", flush=True)
         media = connect(args.media_socket)
         send_frame(media, {"kind": "front_ready"})

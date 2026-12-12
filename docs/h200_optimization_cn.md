@@ -34,3 +34,24 @@
 | **Base-B** | `split2x2` (2+2) | INT8 | 原版 Wan2.2 | 443.5 ms | **542.0 ms** | ~250.0 ms | **> 792 ms** | ~38 GiB | 否 |
 
 > **关键瓶颈**：2 卡 Refiner 单独就需要 **542.0 ms**，已超过 500 ms 实时上限——即使做流水线重叠也绝对无法实时；而 140 GiB H200 显存远未用满，真正缺的是单阶段算力并发度。
+
+---
+
+## Commit 1：4 卡 / 2 卡共享串行并行策略（`split2x2` → `serial4` / `serial2`）
+
+### 思路与原理
+- 140 GiB H200 单卡足以同时常驻 Backbone + Refiner + VAE + T5Gemma 全套权重，不再需要为迁就显存做 2+2 拆卡。
+- 改为 **同组共享串行（`shared_gpus: true` + `serial_stages: true`）**：Backbone 与 Refiner 共享全部 4 卡（`serial4`）或 2 卡（`serial2`），每个 chunk 内按 `Backbone → CUDA 同步 + Gloo barrier → Refiner → VAE → 反馈编码` 严格串行，消除跨阶段显存与算力争抢。
+- 向下兼容 2 卡 `serial2`：将 `T5GemmaTextEncoder` 扩展支持 PP2（`pipeline_parallel_size: 2`），移除 `front.py` 中硬编码的 4 卡假设，并在 `Wan2_2_VAE` 中开放 `single_image_encode_max_pixels`（含 OOM 自动回退分块）避免 2 卡单帧反馈编码退化为慢速分块路径。
+
+### 实测数据（4 × SM90，原版 INT8 权重）
+
+| 指标 | Base-A (`split2x2`) | Commit 1 (`serial4`) | 变化 |
+| :--- | ---: | ---: | ---: |
+| **Backbone (3 步)** | 443.5 ms | **276.2 ms** | **-37.7%** |
+| **Refiner (1 步)** | 542.0 ms | **272.3 ms** | **-49.8%** |
+| **整块估计（配 LightVAE / Wan2.2）** | > 542 / > 792 ms | ≈ 632 / ≈ 827 ms | 打穿 Refiner 500 ms 硬墙 |
+| **画质损失** | — | **0（计算完全等价）** | 无损 |
+| **能否实时（4 卡 / 2 卡）** | 否 / 否 | 否 / 否 | 为后续优化打开空间 |
+
+- **新增配置**：[avatar_mini_serial4.yaml](../configs/engine/avatar_mini_serial4.yaml)、[avatar_mini_serial2.yaml](../configs/engine/avatar_mini_serial2.yaml)（YAML：`shared_gpus`、`serial_stages`、`split_gpus`、`text_encoder.pipeline_parallel_size`、`lightvae.single_image_encode_max_pixels`）。

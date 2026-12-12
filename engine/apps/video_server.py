@@ -76,10 +76,39 @@ class RuntimeSupervisor:
         groups = cfg["groups"]
         if cfg.get("task", "avatar") != "avatar":
             raise ValueError("The realtime video service requires an Avatar runtime config")
-        if any(len(groups[name]) != 4 for name in ("backbone", "refiner")) or len(
-            set(groups["backbone"]) | set(groups["refiner"])
-        ) != 8:
-            raise ValueError("Avatar runtime needs two disjoint groups of four GPUs")
+        variant = cfg["transformer"].get("variant", "pro")
+        backbone_gpus = groups["backbone"]
+        refiner_gpus = groups["refiner"]
+        unique_groups = (
+            len(backbone_gpus) == len(set(backbone_gpus))
+            and len(refiner_gpus) == len(set(refiner_gpus))
+        )
+        group_sizes = (len(backbone_gpus), len(refiner_gpus))
+        distinct_gpus = len(set(backbone_gpus) | set(refiner_gpus))
+        default_layout = group_sizes == (4, 4) and distinct_gpus == 8
+        shared_serial = (
+            cfg.get("shared_gpus") is True
+            and cfg.get("serial_stages") is True
+            and backbone_gpus == refiner_gpus
+            and (group_sizes == (4, 4) or (group_sizes == (2, 2) and variant == "mini"))
+        )
+        split_mini = (
+            cfg.get("split_gpus") is True
+            and group_sizes == (2, 2)
+            and distinct_gpus == 4
+            and variant == "mini"
+        )
+        if not unique_groups or not (default_layout or shared_serial or split_mini):
+            raise ValueError(
+                "Avatar runtime requires two disjoint 4-GPU groups, or an explicitly enabled "
+                "shared serial (4-GPU / Mini 2-GPU) or Mini 2+2 split layout"
+            )
+        if shared_serial:
+            logging.getLogger("uvicorn.error").info(
+                "Avatar %s shared serial layout active on %d GPUs",
+                variant,
+                len(backbone_gpus),
+            )
         self.socket_dir.mkdir(parents=True, exist_ok=True)
         for path in (self.front_socket, self.media_socket, self.control_socket, self.text_socket):
             if os.path.exists(path):
@@ -92,9 +121,11 @@ class RuntimeSupervisor:
         self.reader.start()
 
         env = dict(os.environ, PYTHONPATH=str(ROOT))
+        if (shared_serial or split_mini) and os.environ.get("PYTHONPATH"):
+            env["PYTHONPATH"] += os.pathsep + os.environ["PYTHONPATH"]
         if gpu_gate is not None:
             env[GPU_LOAD_GATE] = str(gpu_gate)
-        torchrun = [sys.executable, "-m", "torch.distributed.run", "--nproc_per_node", "4", "--standalone"]
+        torchrun = [sys.executable, "-m", "torch.distributed.run", "--standalone", "--local-addr=127.0.0.1"]
         text_config = cfg["text_encoder"]
         front_text = text_config.get("tensor_parallel") or text_config.get("pipeline_parallel")
         text_args = ["--text-socket", self.text_socket] if front_text else []
@@ -102,6 +133,7 @@ class RuntimeSupervisor:
         self.front = subprocess.Popen(
             [
                 *torchrun,
+                "--nproc_per_node", str(len(refiner_gpus)),
                 "-m", "engine.runtime.front",
                 "--config", self.config,
                 "--socket", self.front_socket,
@@ -110,11 +142,12 @@ class RuntimeSupervisor:
                 *text_args,
                 *(["--audio-aac"] if self.audio_aac else []),
             ],
-            env={**env, "CUDA_VISIBLE_DEVICES": ",".join(map(str, groups["refiner"]))},
+            env={**env, "CUDA_VISIBLE_DEVICES": ",".join(map(str, refiner_gpus))},
         )
         self.backbone = subprocess.Popen(
             [
                 *torchrun,
+                "--nproc_per_node", str(len(backbone_gpus)),
                 "-m", "engine.runtime.backbone",
                 "--config", self.config,
                 "--socket", self.front_socket,
@@ -122,7 +155,7 @@ class RuntimeSupervisor:
                 "--startup-timeout", str(timeout_s),
                 *text_args,
             ],
-            env={**env, "CUDA_VISIBLE_DEVICES": ",".join(map(str, groups["backbone"]))},
+            env={**env, "CUDA_VISIBLE_DEVICES": ",".join(map(str, backbone_gpus))},
         )
         self._wait_front_ready(deadline)
         self.control_listener.settimeout(0.5)
