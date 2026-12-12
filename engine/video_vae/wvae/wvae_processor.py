@@ -11,7 +11,7 @@ import torch.distributed as dist
 import torch.nn.functional as F
 
 from .light_wan2_2 import LightWan2_2_VAE
-from .wan2_2 import Wan2_2_VAE
+from .wan2_2 import CausalConv3d, Upsample, Wan2_2_VAE
 
 
 _LIGHT_VAE_OPTIMIZATIONS = (
@@ -19,6 +19,9 @@ _LIGHT_VAE_OPTIMIZATIONS = (
     "temporal_channels_last",
     "compile_temporal_channels_last",
 )
+
+
+_WAN22_STEADY_OPTIMIZATION = "compile_steady_temporal_channels_last"
 
 
 def resolve_wvae_torch_dtype(dtype) -> torch.dtype:
@@ -70,8 +73,10 @@ class WVAEProcessor:
         if use_light_decoder:
             if optimization not in _LIGHT_VAE_OPTIMIZATIONS:
                 raise ValueError(f"Unsupported LightVAE optimization: {optimization!r}")
-        elif optimization != "baseline":
+        elif optimization not in ("baseline", _WAN22_STEADY_OPTIMIZATION):
             raise ValueError(f"Unsupported Wan2.2 VAE optimization: {optimization!r}")
+        elif encoder_only and optimization == _WAN22_STEADY_OPTIMIZATION:
+            raise ValueError("Wan2.2 VAE decoder optimization requires encoder_only=False")
         self.optimization = optimization
         if self.use_light_decoder:
             if encoder_only:
@@ -125,11 +130,18 @@ class WVAEProcessor:
             decoder = model.decoder
             torch.backends.cudnn.benchmark = True
             torch.backends.cudnn.benchmark_limit = 10
+            compile_steady = self.optimization == _WAN22_STEADY_OPTIMIZATION
             for module in decoder.modules():
-                if isinstance(module, torch.nn.Conv3d):
+                if compile_steady and isinstance(module, CausalConv3d):
+                    module.enable_native_spatial_padding_and_channels_last()
+                elif isinstance(module, torch.nn.Conv3d):
                     module.weight.data = module.weight.data.contiguous(memory_format=torch.channels_last_3d)
+                elif compile_steady and isinstance(module, Upsample):
+                    module._native_bf16 = True
             model.stream_temporal_batch = True
-            if self.optimization == "compile_temporal_channels_last":
+            if compile_steady:
+                model._stream_steady_decoder = torch.compile(decoder.forward, mode="default")
+            elif self.optimization == "compile_temporal_channels_last":
                 decoder.forward = torch.compile(decoder.forward, mode="default")
 
     def sleep(self) -> None:

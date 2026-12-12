@@ -46,21 +46,36 @@ class CausalConv3d(nn.Conv3d):
         )
         self.padding = (0, 0, 0)
 
+    def enable_native_spatial_padding_and_channels_last(self) -> None:
+        """Use Conv3d's padding for the symmetric spatial axes."""
+        left, right, top, bottom, front, back = self._padding
+        if left == right and top == bottom and (left or top):
+            self.padding = (0, top, left)
+            self._padding = (0, 0, 0, 0, front, back)
+        self.weight.data = self.weight.data.contiguous(memory_format=torch.channels_last_3d)
+        self._channels_last_3d_activation = True
+
     def forward(self, x, cache_x=None):
         if (getattr(self, '_single_image_conv2d', False) and cache_x is None
                 and x.shape[2] == 1 and self.stride[0] == self.dilation[0] == 1
                 and self._padding[4] == self.kernel_size[0] - 1):
             # The earlier temporal kernel planes multiply only causal zero padding.
-            return F.conv2d(x[:, :, 0], self.weight[:, :, -1], self.bias,
-                            self.stride[1:], (self._padding[2], self._padding[0]),
-                            self.dilation[1:], self.groups).unsqueeze(2)
+            spatial_padding = (
+                self.padding[1] + self._padding[2], self.padding[2] + self._padding[0],
+            )
+            return F.conv2d(
+                x[:, :, 0], self.weight[:, :, -1], self.bias, self.stride[1:],
+                spatial_padding, self.dilation[1:], self.groups,
+            ).unsqueeze(2)
         padding = list(self._padding)
         if cache_x is not None and self._padding[4] > 0:
             cache_x = cache_x.to(x.device)
             x = torch.cat([cache_x, x], dim=2)
             padding[4] -= cache_x.shape[2]
-        x = F.pad(x, padding)
-
+        if any(padding):
+            x = F.pad(x, padding)
+        if getattr(self, "_channels_last_3d_activation", False):
+            x = x.contiguous(memory_format=torch.channels_last_3d)
         return super().forward(x)
 
 
@@ -81,12 +96,21 @@ class RMS_norm(nn.Module):
 
 
 class Upsample(nn.Upsample):
+    _native_bf16 = False
 
     def forward(self, x):
-        """
-        Fix bfloat16 support for nearest neighbor interpolation.
-        """
+        if self._native_bf16:
+            return super().forward(x)
+        # Retain the FP32 interpolation path for other decoders.
         return super().forward(x.float()).type_as(x)
+
+
+def _cache_tail(x: torch.Tensor) -> torch.Tensor:
+    # A preserve-format clone may be elided by Inductor, leaving two frames
+    # backed by the entire chunk. Request compact strides in the input layout.
+    channels_last = x.is_contiguous(memory_format=torch.channels_last_3d)
+    layout = torch.channels_last_3d if channels_last else torch.contiguous_format
+    return x[:, :, -CACHE_T:].clone(memory_format=layout)
 
 
 class Resample(nn.Module):
@@ -131,8 +155,9 @@ class Resample(nn.Module):
                     feat_cache[idx] = "Rep"
                     feat_idx[0] += 1
                 else:
-                    cache_x = x[:, :, -CACHE_T:, :, :].clone()
-                    if cache_x.shape[2] < 2 and feat_cache[idx] is not None and feat_cache[idx] != "Rep":
+                    is_rep = isinstance(feat_cache[idx], str) and feat_cache[idx] == "Rep"
+                    cache_x = _cache_tail(x)
+                    if cache_x.shape[2] < 2 and not is_rep:
                         cache_x = torch.cat(
                             [
                                 feat_cache[idx][:, :, -1, :, :].unsqueeze(2).to(cache_x.device),
@@ -140,12 +165,12 @@ class Resample(nn.Module):
                             ],
                             dim=2,
                         )
-                    if cache_x.shape[2] < 2 and feat_cache[idx] is not None and feat_cache[idx] == "Rep":
+                    if cache_x.shape[2] < 2 and is_rep:
                         cache_x = torch.cat(
                             [torch.zeros_like(cache_x).to(cache_x.device), cache_x],
                             dim=2,
                         )
-                    if feat_cache[idx] == "Rep":
+                    if is_rep:
                         x = self.time_conv(x)
                     else:
                         x = self.time_conv(x, feat_cache[idx])
@@ -217,7 +242,7 @@ class ResidualBlock(nn.Module):
         for layer in self.residual:
             if isinstance(layer, CausalConv3d) and feat_cache is not None:
                 idx = feat_idx[0]
-                cache_x = x[:, :, -CACHE_T:, :, :].clone()
+                cache_x = _cache_tail(x)
                 if cache_x.shape[2] < 2 and feat_cache[idx] is not None:
                     cache_x = torch.cat(
                         [
@@ -526,7 +551,7 @@ class Encoder3d(nn.Module):
 
         if feat_cache is not None:
             idx = feat_idx[0]
-            cache_x = x[:, :, -CACHE_T:, :, :].clone()
+            cache_x = _cache_tail(x)
             if cache_x.shape[2] < 2 and feat_cache[idx] is not None:
                 cache_x = torch.cat(
                     [
@@ -556,7 +581,7 @@ class Encoder3d(nn.Module):
         for layer in self.head:
             if isinstance(layer, CausalConv3d) and feat_cache is not None:
                 idx = feat_idx[0]
-                cache_x = x[:, :, -CACHE_T:, :, :].clone()
+                cache_x = _cache_tail(x)
                 if cache_x.shape[2] < 2 and feat_cache[idx] is not None:
                     cache_x = torch.cat(
                         [
@@ -627,7 +652,7 @@ class Decoder3d(nn.Module):
     def forward(self, x, feat_cache=None, feat_idx=[0], first_chunk=False):
         if feat_cache is not None:
             idx = feat_idx[0]
-            cache_x = x[:, :, -CACHE_T:, :, :].clone()
+            cache_x = _cache_tail(x)
             if cache_x.shape[2] < 2 and feat_cache[idx] is not None:
                 cache_x = torch.cat(
                     [
@@ -657,7 +682,7 @@ class Decoder3d(nn.Module):
         for layer in self.head:
             if isinstance(layer, CausalConv3d) and feat_cache is not None:
                 idx = feat_idx[0]
-                cache_x = x[:, :, -CACHE_T:, :, :].clone()
+                cache_x = _cache_tail(x)
                 if cache_x.shape[2] < 2 and feat_cache[idx] is not None:
                     cache_x = torch.cat(
                         [
@@ -861,7 +886,11 @@ class WanVAE_(nn.Module):
         x = self.conv2(z_chunk)
         if getattr(self, "stream_temporal_batch", False) and not self._stream_first_frame:
             self._conv_idx = [0]
-            output = self.decoder(x, feat_cache=self._feat_map, feat_idx=self._conv_idx, first_chunk=False)
+            decoder = self.decoder
+            steady_decoder = getattr(self, "_stream_steady_decoder", None)
+            if steady_decoder is not None and x.shape[2] == 3:
+                decoder = steady_decoder
+            output = decoder(x, feat_cache=self._feat_map, feat_idx=self._conv_idx, first_chunk=False)
             return unpatchify(output, patch_size=2)
         chunk_outs = []
         for i in range(x.shape[2]):

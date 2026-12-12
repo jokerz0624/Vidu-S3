@@ -72,6 +72,37 @@ def _waveform_bytes(waveform: torch.Tensor) -> bytes:
     return pcm.tobytes()
 
 
+def _build_video_vae(config: dict) -> WVAEProcessor:
+    video = config["video_vae"]
+    decoder = video.get("decoder", "light")
+    if decoder == "light":
+        options = config["lightvae"]
+        filename = video.get("filename")
+        student = {
+            "studentPath": _resolve(options["path"], options.get("filename"), options.get("subfolder")),
+            "pruning_rate": options["pruning_rate"],
+            "use_ema": options["use_ema"],
+        }
+    elif decoder == "wan22":
+        options = video
+        filename = video.get("filename") or "Wan2.2_VAE.pth"
+        student = {}
+    else:
+        raise ValueError(f"Unsupported video VAE decoder: {decoder!r}")
+
+    return WVAEProcessor(
+        _resolve(video["path"], filename),
+        use_light_decoder=decoder == "light",
+        decoder_only=False,
+        dtype=options["dtype"],
+        parallel=True,
+        optimization=options.get("optimization", "baseline"),
+        single_frame_conv2d=options.get("single_frame_conv2d", False),
+        single_image_encode_max_pixels=options.get("single_image_encode_max_pixels"),
+        **student,
+    )
+
+
 def _run(args, cfg: dict, device: torch.device) -> None:
     compile_cache = CompileArtifactCache("front", cfg)
     rank_zero = dist.get_rank() == 0
@@ -79,21 +110,7 @@ def _run(args, cfg: dict, device: torch.device) -> None:
     command_group = dist.new_group(backend="gloo")
     preset = int(cfg.get("resolution", {}).get("backbone", 512))
     seed = int(cfg.get("seed", 0))
-    video = cfg["video_vae"]
-    light = cfg["lightvae"]
-    vae = WVAEProcessor(
-        _resolve(video["path"], video.get("filename")),
-        use_light_decoder=True,
-        studentPath=_resolve(light["path"], light.get("filename"), light.get("subfolder")),
-        pruning_rate=light["pruning_rate"],
-        use_ema=light["use_ema"],
-        decoder_only=False,
-        dtype=light["dtype"],
-        parallel=True,
-        optimization=light.get("optimization", "baseline"),
-        single_frame_conv2d=light.get("single_frame_conv2d", False),
-        single_image_encode_max_pixels=light.get("single_image_encode_max_pixels"),
-    )
+    vae = _build_video_vae(cfg)
     vae.initialize()
     options = dict(cfg["refiner"], role="refiner", device=device, cp_group=dist.group.WORLD)
     refiner = build_vidu_s3_model(options, task="avatar")

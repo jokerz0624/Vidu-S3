@@ -170,3 +170,32 @@ Baseline measurements of the upstream **2+2 split on 4 × SM90**:
 
 - *(Pro supports 1-GPU or TP4; 2-GPU realtime targets Mini.)*
 - **Added config**: [avatar_pro_serial4_fp8.yaml](../configs/engine/avatar_pro_serial4_fp8.yaml) (YAML: `transformer.gemm_backend: bf16` + `transformer.fp8_video: true` + `transformer.compile_model: true`).
+
+---
+
+## Commit 7: Restore Full Wan2.2 VAE Decoder with B2 Layout & Whole-Graph Compilation — [First 4-GPU Full-VAE HD Realtime]
+
+> [!IMPORTANT]
+> **Milestone: First 4-GPU HD Realtime with Full `Wan2.2_VAE.pth` (`halo=4`)**  
+> 4-GPU FP8 + full `Wan2.2_VAE.pth` reaches **`387.8 ms`** mean (`382.4 ms` P90, **`+112.2 ms`** headroom) — delivering full unpruned VAE sharpness in realtime on 4 × H200.
+
+### Why Restore the Original Full Wan2.2 VAE?
+- Upstream adopted the 75%-pruned `LightVAE` primarily as a **speed compromise to meet realtime targets on 8 consumer GPUs**.
+- In our side-by-side visual and quantitative tests, **the original full-capacity `Wan2.2_VAE.pth` looks noticeably sharper**: `LightVAE` drops to **36.28 dB** avg (**35.41 dB** worst frame) with visible smudging on fine hair, knitwear texture, and microphone mesh.
+- With 4-GPU FP8 Backbone + Refiner already down to **~225 ms**, we have ~275 ms left in the 500 ms budget — enough to bring back full `Wan2.2_VAE.pth` and optimize its execution into realtime.
+
+### Design & Rationale
+1. **B2 layout & temporal batching**: Native spatial padding, `channels_last_3d` Conv3d weights/activations, native BF16 nearest-neighbor upsampling, and 3-step steady temporal batching.
+2. **Whole-graph compilation (49 graphs → 2 whole graphs)**: In `Resample.forward`, `feat_cache[idx] == "Rep"` triggered Dynamo graph break `GB0208` (tensor vs. string comparison), exhausting `recompile_limit=8` and forcing eager fallback. Checking `isinstance(..., str)` first collapses steady decoding into **2 whole graphs** under the default limit.
+3. **Compact causal cache (`_cache_tail`)**: TorchInductor can elide a default 2-frame `.clone()` into a view, pinning the full 12-frame activation buffer in VRAM. Explicitly cloning into a compact memory format eliminates this memory bloat.
+
+### Measured Results (4 × SM90, Full `Wan2.2_VAE.pth`, `halo=4`)
+
+| Metric | Baseline Wan2.2 | B2 Layout | B2 + Whole-Graph (This Commit) | Total Delta |
+| :--- | ---: | ---: | ---: | ---: |
+| **Isolated Decode Mean** | ~250.0 ms | 187.5 ms | **131.4 ms** | **-47.5%** |
+| **End-to-end (4-GPU FP8 + Wan2.2 `halo=4`)** | — | — | **387.8 / 382.4 ms** (VAE 123.5 ms) | **+112.2 ms headroom** |
+| **Net Peak VRAM/GPU** | — | — | **60.6 GiB** | On par with LightVAE |
+| **Quality Fidelity** | Reference | — | **58.85 dB** (vs FP32, algorithmically lossless) | Full HD detail restored |
+
+- **Added switches**: YAML `video_vae.decoder: light | wan22`, `video_vae.optimization: baseline | compile_steady_temporal_channels_last`.

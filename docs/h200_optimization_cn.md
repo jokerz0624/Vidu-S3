@@ -170,3 +170,32 @@
 
 - *(Pro 仅支持 1 卡或 4 卡 TP，2 卡实时面向 Mini。)*
 - **新增配置**：[avatar_pro_serial4_fp8.yaml](../configs/engine/avatar_pro_serial4_fp8.yaml)（YAML：`transformer.gemm_backend: bf16` + `transformer.fp8_video: true` + `transformer.compile_model: true`）。
+
+---
+
+## Commit 7：恢复原版 Wan2.2 VAE 高清解码与整图编译优化——【首次达成 4 卡原版 VAE 高清实时】
+
+> [!IMPORTANT]
+> **里程碑：首次在「原版全容量 Wan2.2 VAE」下跨过 4 卡高清实时门槛（`halo=4`）**  
+> 4 卡 FP8 + 原版 `Wan2.2_VAE.pth` 端到端 **`387.8 ms`**（P90 `382.4 ms`，余量 **`+112.2 ms`**），无需再向剪枝 LightVAE 妥协画质即可稳定实时推理。
+
+### 为什么要换回原版 Wan2.2 VAE？
+- 原项目默认采用 75% 剪枝的 `LightVAE`，本质上是 **8 张消费卡环境下为了压进实时预算而做的画质妥协**。
+- 在我们的同源对比实测中，**原版全容量 `Wan2.2_VAE.pth` 的实际观感明显更佳**：`LightVAE` 相对原版平均 PSNR 仅 **36.28 dB**（最差帧 **35.41 dB**），在发丝、针织毛衣纹理和麦克风网罩等高频区域存在明显涂抹感；而原版 VAE 细节锐利通透。
+- 经过前面几步优化，4 卡 FP8 下 Backbone + Refiner 已压到 **~225 ms**，距离 500 ms 预算还有 ~275 ms 余量——完全有条件把原版 `Wan2.2_VAE.pth` 拿回来，并通过深度优化解码执行将其压进实时区间。
+
+### 实现思路与原理
+1. **B2 布局与时间批处理**：改用原生空间 padding、`channels_last_3d` 权重/激活、原生 BF16 最近邻上采样，以及稳态 3 时间步一次送入解码器。
+2. **消除断图（49 碎图 → 2 整图）**：`Resample.forward` 中原有的 `feat_cache[idx] == "Rep"` 会让 Dynamo 因“张量与字符串比较”触发 `GB0208` 断图并击穿 `recompile_limit=8`，导致稳态解码退回 Eager。改为先判断 `isinstance(..., str)` 后，稳态解码合并为 **2 张整图**，无需调高 `recompile_limit`。
+3. **修复编译期因果缓存显存膨胀（`_cache_tail`）**：TorchInductor 会将默认的 2 帧切片 `.clone()` 折叠为视图，导致缓存一直钉住整段 12 帧的底层大张量。显式克隆到紧凑内存布局后彻底释放多余显存。
+
+### 实测数据（4 × SM90，原版 `Wan2.2_VAE.pth`，`halo=4`）
+
+| 指标 | 原版 Wan2.2 未优化 | B2 布局优化 | B2 + 整图编译（本提交） | 累计变化 |
+| :--- | ---: | ---: | ---: | ---: |
+| **单模块解码均值** | ~250.0 ms | 187.5 ms | **131.4 ms** | **-47.5%** |
+| **端到端（4 卡 FP8 + Wan2.2 `halo=4`）** | — | — | **387.8 / 382.4 ms**（VAE 123.5 ms） | **+112.2 ms 余量** |
+| **整机单卡净显存峰值** | — | — | **60.6 GiB** | 与 LightVAE 持平 |
+| **画质保真度** | 基准 | — | **58.85 dB**（相对 FP32，算法无损） | 完整恢复高清细节 |
+
+- **新增开关**：YAML `video_vae.decoder: light | wan22`、`video_vae.optimization: baseline | compile_steady_temporal_channels_last`。
