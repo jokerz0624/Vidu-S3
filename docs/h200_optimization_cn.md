@@ -1,0 +1,36 @@
+# Vidu-S3 H200 / SM90 实时推理性能优化记录
+
+[English Version](h200_optimization_en.md)
+
+## 背景与目标
+
+官方 Vidu-S3 的实时流式推理方案面向 **8 张消费级/中小显存显卡**设计：通过 **4+4 拆分流水线**（Backbone 独占 4 卡，Refiner + VAE + T5Gemma 独占另外 4 卡）、分组 INT8 量化、SageAttention 以及 75% 剪枝的 `LightVAE` 将单块延迟压进实时预算。
+
+本系列优化面向 **NVIDIA H200 / SM90（140 GiB HBM3e + 高速 NVLink + 原生 Hopper FP8 / FA3）**，目标是在 **4 卡甚至 2 卡**上跑通高质量、可复现的实时流式推理：
+- **实时预算**：Avatar 流式输出 `768 × 1376 @ 24 FPS`，稳态每 chunk 生成 12 帧（0.5 s），要求整块端到端耗时 **< 500 ms**。
+- **核心思路**：充分利用 H200 的大显存与 Hopper 算力，先通过架构与算子优化打穿 **4 卡 BF16 / 2 卡 FP8 实时**，再恢复原版全容量 `Wan2.2_VAE.pth` 拿回高清画质并实现 **4 卡全容量 VAE 实时**。
+
+### 测试环境与统一口径
+
+- **硬件**：4 × NVIDIA L20X SM90（H200 级架构，每卡 143.7 GiB HBM3e，NV18 NVLink，驱动 `550.127.08`）。
+- **软件**：Python 3.14.10、PyTorch 2.11.0+cu130、Triton 3.6.0、NCCL 2.28.9、FlashAttention-3。
+- **任务**：Avatar Mini（Backbone 3 步 `384×688` → Refiner 1 步 `768×1376`）及 Pro（29 层 MoE Backbone + Refiner）。
+- **计时口径**：在 rank 0 用单调时钟统计稳态 chunk（跳过预热与首次编译），包含音频特征、Backbone、Refiner、VAE 解码、跨进程通信与末帧反馈编码，不含 H.264 编码与网络播放。
+
+---
+
+## 原版推理实现与 4 卡基线实测
+
+官方默认配置（`configs/engine/avatar_mini_infer.yaml`）的核心推理特征：
+1. **并行策略**：8 卡 4+4 独立分组流水线并行；直接缩减到 4 卡时，传统拆分方式为 **2+2（`split2x2`）**。
+2. **计算与注意力**：量化版权重采用分组 INT8（`Int8Linear`，每步动态量化激活 + Triton INT8 GEMM），默认 SageAttention，未启用 `torch.compile` 与静态提示词缓存。
+3. **视频解码**：默认采用 75% 通道剪枝的 `LightVAE`（按时间步逐帧循环解码），以牺牲部分高频细节换取低解码耗时。
+
+在 **4 × SM90 上直接跑原版 2+2 拆分** 的基线实测如下：
+
+| 基线配置 | 并行策略 | 精度 | 解码器 | Backbone (3 步) | Refiner (1 步) | VAE 解码 | 整块瓶颈 | 单卡净显存 | 4 卡实时 |
+| :--- | :--- | :--- | :--- | ---: | ---: | ---: | ---: | ---: | :---: |
+| **Base-A** | `split2x2` (2+2) | INT8 | LightVAE | 443.5 ms | **542.0 ms** | 55.1 ms | **> 542 ms** | ~35 GiB | 否 |
+| **Base-B** | `split2x2` (2+2) | INT8 | 原版 Wan2.2 | 443.5 ms | **542.0 ms** | ~250.0 ms | **> 792 ms** | ~38 GiB | 否 |
+
+> **关键瓶颈**：2 卡 Refiner 单独就需要 **542.0 ms**，已超过 500 ms 实时上限——即使做流水线重叠也绝对无法实时；而 140 GiB H200 显存远未用满，真正缺的是单阶段算力并发度。
