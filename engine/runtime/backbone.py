@@ -23,8 +23,10 @@ from ..text_encoder import T5GemmaTextEncoder
 from ..transformer import ViduS3AvatarBackboneRequest, build_vidu_s3_model
 from ..wav2vec import Wav2Vec2Encoder
 from ..wav2vec.encoder import sinc_resample
+from .compile_cache import CompileArtifactCache
 from .contracts import AVATAR_AUDIO_RATE, AVATAR_CHUNK_BYTES, AVATAR_CONTROL_IDLE_SECONDS, AVATAR_INPUT_RATE
 from .ipc import broadcast_tensors, connect, recv_msg, send_msg
+from .nccl_compat import configure_nccl_graph_registration
 from .prompt_updates import PromptUpdates
 from .references import MAX_REFERENCES
 from .shm_queue import SharedChunkQueue
@@ -131,6 +133,7 @@ def _load_backbone(transformer: dict, timesteps, device: torch.device):
 
 
 def _run(args, cfg: dict, device: torch.device) -> None:
+    compile_cache = CompileArtifactCache("backbone", cfg)
     rank_zero = dist.get_rank() == 0
     command_group = dist.new_group(backend="gloo")
     model = _load_backbone(cfg["transformer"], cfg.get("timesteps"), device)
@@ -139,6 +142,7 @@ def _run(args, cfg: dict, device: torch.device) -> None:
     preparations = {}
     prepared = OrderedDict()
     with ExitStack() as cleanup:
+        cleanup.callback(compile_cache.save)
         if rank_zero:
             if args.text_socket is None:
                 text = T5GemmaTextEncoder.from_config(cfg["text_encoder"])
@@ -217,6 +221,10 @@ def _run(args, cfg: dict, device: torch.device) -> None:
             if kind == "backbone.reload":
                 if resolution is not None:
                     raise RuntimeError("Cannot reload an active Avatar session")
+                if command[0]["transformer"] != cfg["transformer"]:
+                    # Exports are process-wide. Keep mixed model artifacts out of the startup cache.
+                    compile_cache.save()
+                    compile_cache.enabled = False
                 model.release()
                 del model
                 torch.cuda.empty_cache()
@@ -412,6 +420,7 @@ def _run(args, cfg: dict, device: torch.device) -> None:
                     if reply is None or reply.get("kind") != expected:
                         raise RuntimeError(f"front did not acknowledge {kind}: {reply!r}")
                 model.reset()
+                compile_cache.save()
                 head = resolution = previous_wave = None
                 active_references = {}
                 staged_references = None
@@ -443,6 +452,7 @@ def main() -> None:
     local_rank = int(os.environ["LOCAL_RANK"])
     torch.cuda.set_device(local_rank)
     device = torch.device("cuda", local_rank)
+    configure_nccl_graph_registration()
     dist.init_process_group("nccl", device_id=device)
     try:
         _run(args, cfg, device)

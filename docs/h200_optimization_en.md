@@ -99,3 +99,30 @@ Baseline measurements of the upstream **2+2 split on 4 × SM90**:
 
 - **Quality**: **62.74 dB** PSNR vs uncompiled LightVAE (algorithmically lossless).
 - **Added switch**: YAML `lightvae.optimization: baseline | temporal_channels_last | compile_temporal_channels_last`.
+
+---
+
+## Commit 4: Steady-State DiT `torch.compile`, Role-Isolated Cache, NCCL Guard & Dynamic Prompts — [4-GPU BF16 Realtime with ~100 ms Margin]
+
+> [!IMPORTANT]
+> **Milestone: Comfortable 4-GPU BF16 Realtime Margin (Mini BF16 + LightVAE)**  
+> End-to-end latency drops to **`403.1 ms`** mean (`415.0 ms` P90, 84/84 chunks `< 500 ms`, **`+96.9 ms`** headroom) while preserving full BF16 precision and zero-recompile live prompt switching.
+
+### Design & Rationale
+1. **Steady compilation**: Compile Mini Backbone once the rolling KV window stabilizes (`max-autotune-no-cudagraphs`); warm up compiled Refiner before native CUDA Graph capture.
+2. **Zero-recompile dynamic prompts**: Mark each layer's caption KV length dynamic (`2 .. max_len`); verified 100% graph reuse across live 19–530 token prompt switches.
+3. **Role-isolated compile cache (`compile_cache.py`)**: Persist snapshots per role/rank. Backbone fingerprints only Transformer sources while Front also fingerprints VAE sources, preventing VAE changes from invalidating Backbone caches.
+4. **NCCL compatibility guard (`nccl_compat.py`)**: Automatically sets `NCCL_GRAPH_REGISTER=0` on NCCL `< 2.32.3` to avoid CUDA Graph IPC registration issues.
+
+### Measured Results (4 × SM90, `serial4`, BF16 MLP + LightVAE)
+
+| Module | Commit 3 (Uncompiled DiT) | Commit 4 (Compiled) | Delta |
+| :--- | ---: | ---: | ---: |
+| **Backbone (3 steps)** | 181.4 ms | **156.7 ms** | **-13.6%** |
+| **Refiner (1 step)** | 217.7 ms | **181.9 ms** | **-16.4%** |
+| **LightVAE / Other** | 36.1 / 26.5 ms | 36.5 / 27.9 ms | — |
+| **Total Mean / P90** | 461.6 / 467.8 ms | **403.1 / 415.0 ms** | **-12.7% (+96.9 ms headroom, 84/84 < 500 ms)** |
+| **Net Peak VRAM/GPU** | 62.0 GiB | **61.3 GiB** | Slightly lower |
+
+- **Quality**: Algorithmically lossless (full BF16 computation preserved).
+- **Added switches**: YAML `transformer.compile_model`, `refiner.compile_model`, `compile_mode`; Env `VIDU_COMPILE_CACHE`, `VIDU_COMPILE_ARTIFACT_DIR`, `NCCL_GRAPH_REGISTER`.

@@ -18,8 +18,10 @@ from huggingface_hub import hf_hub_download
 from ..text_encoder import T5GemmaTextEncoder
 from ..transformer import ViduS3AvatarRefinerRequest, build_vidu_s3_model
 from ..video_vae.wvae import WVAEProcessor
+from .compile_cache import CompileArtifactCache
 from .contracts import AVATAR_AUDIO_RATE, AVATAR_CONTROL_IDLE_SECONDS, AVATAR_FPS, model_resolution
 from .ipc import broadcast_tensors, connect, recv_msg, send_frame, send_msg
+from .nccl_compat import configure_nccl_graph_registration
 from .package_encoder import PackageEncoder
 from .shm_queue import SharedChunkQueue
 from .worker_lifecycle import wait_for_gpu_load
@@ -71,6 +73,7 @@ def _waveform_bytes(waveform: torch.Tensor) -> bytes:
 
 
 def _run(args, cfg: dict, device: torch.device) -> None:
+    compile_cache = CompileArtifactCache("front", cfg)
     rank_zero = dist.get_rank() == 0
     pipeline_text = args.text_socket is not None and cfg["text_encoder"].get("pipeline_parallel", False)
     command_group = dist.new_group(backend="gloo")
@@ -138,6 +141,7 @@ def _run(args, cfg: dict, device: torch.device) -> None:
             pipeline = None
         vae.streaming_decode_finish()
         refiner.reset()
+        compile_cache.save()
         reference_latent = None
         frame_index = latent_start = 0
         last_frame_tap = 0.0
@@ -328,6 +332,7 @@ def _run(args, cfg: dict, device: torch.device) -> None:
                 reset_session()
                 break
     finally:
+        compile_cache.save()
         for hook in text_hooks:
             hook.remove()
         if rank_zero:
@@ -357,6 +362,7 @@ def main() -> None:
     local_rank = int(os.environ["LOCAL_RANK"])
     torch.cuda.set_device(local_rank)
     device = torch.device("cuda", local_rank)
+    configure_nccl_graph_registration()
     dist.init_process_group("nccl", device_id=device)
     try:
         cfg = yaml.safe_load(Path(args.config).read_text(encoding="utf-8"))

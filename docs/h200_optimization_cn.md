@@ -99,3 +99,30 @@
 
 - **画质损失**：相对未编译 LightVAE PSNR **62.74 dB**（算法无损）。
 - **新增开关**：YAML `lightvae.optimization: baseline | temporal_channels_last | compile_temporal_channels_last`。
+
+---
+
+## Commit 4：DiT 稳态编译、分角色缓存、NCCL 护栏与动态提示词——【4 卡 BF16 充裕实时】
+
+> [!IMPORTANT]
+> **里程碑：4 卡 BF16 实时安全余量突破 ~100 ms（Mini BF16 + LightVAE）**  
+> 端到端均值压至 **`403.1 ms`**（P90 `415.0 ms`，84/84 块 `< 500 ms`，余量 **`+96.9 ms`**），兼顾 BF16 无损精度与动态 prompt 在线切换零重编译。
+
+### 思路与原理
+1. **稳态编译**：Backbone 等滚动 KV 窗口填满后再触发 `torch.compile`（默认 `max-autotune-no-cudagraphs`）；Refiner 先编译预热再捕获原生 CUDA Graph。
+2. **动态提示词零重编译**：将各层 caption KV 序列长度标记为动态维（`2 .. max_len`），实测提示词在 19–530 token 间在线切换时 100% 复用已有计算图，零重编。
+3. **分角色持久化缓存（`compile_cache.py`）**：按角色与 rank 持久化编译产物；Backbone 仅对 Transformer 源码取指纹，Front 额外纳入 VAE 源码，避免改 VAE 牵连 Backbone 重编。
+4. **NCCL 兼容护栏（`nccl_compat.py`）**：对 NCCL `< 2.32.3` 自动设置 `NCCL_GRAPH_REGISTER=0`，规避 CUDA Graph IPC 映射异常。
+
+### 实测数据（4 × SM90，`serial4`，BF16 MLP + LightVAE）
+
+| 模块 | Commit 3（未编 DiT） | Commit 4（稳态编译） | 变化 |
+| :--- | ---: | ---: | ---: |
+| **Backbone (3 步)** | 181.4 ms | **156.7 ms** | **-13.6%** |
+| **Refiner (1 步)** | 217.7 ms | **181.9 ms** | **-16.4%** |
+| **LightVAE / Other** | 36.1 / 26.5 ms | 36.5 / 27.9 ms | — |
+| **整块均值 / P90** | 461.6 / 467.8 ms | **403.1 / 415.0 ms** | **-12.7%（+96.9 ms 余量，84/84 达标）** |
+| **单卡净显存峰值** | 62.0 GiB | **61.3 GiB** | 持平略降 |
+
+- **画质损失**：算法无损，保留 BF16 计算精度。
+- **新增开关**：YAML `transformer.compile_model` / `refiner.compile_model` / `compile_mode`；环境变量 `VIDU_COMPILE_CACHE`、`VIDU_COMPILE_ARTIFACT_DIR`、`NCCL_GRAPH_REGISTER`。

@@ -50,6 +50,8 @@ class ViduS3DenseRefiner(nn.Module):
         task: str = "avatar",
         cp_group: dist.ProcessGroup | None = None,
         bf16_mlps: bool = False,
+        compile_model: bool = False,
+        compile_mode: str = "max-autotune-no-cudagraphs",
     ) -> None:
         super().__init__()
         if task not in ("avatar", "editing"):
@@ -117,6 +119,11 @@ class ViduS3DenseRefiner(nn.Module):
             count = use_bf16_mlps(self)
             torch.cuda.empty_cache()
             print(f"{self.KIND}: converted {count} MLP projections to dequantized BF16", flush=True)
+        self._compiled_forward = None
+        if compile_model:
+            self._compiled_forward = torch.compile(
+                self.forward_with_positions, mode=compile_mode, dynamic=False,
+            )
         self.forward_graphs: dict[bool, RefinerGraph] = {}
         self.graph_geometry: torch.Size | None = None
         self.graph_capture_stream: torch.cuda.Stream | None = None
@@ -276,9 +283,10 @@ class ViduS3DenseRefiner(nn.Module):
             self.graph_capture_stream = torch.cuda.Stream(device=state.device)
         stream = self.graph_capture_stream
         stream.wait_stream(caller)
+        forward = self._compiled_forward or self.forward_with_positions
         with torch.cuda.stream(stream):
             for _ in range(3):
-                self.forward_with_positions(state, audio_ref, positions)
+                forward(state, audio_ref, positions)
         caller.wait_stream(stream)
 
         # Variants share scratch memory: their inputs are independent, and each
@@ -288,7 +296,7 @@ class ViduS3DenseRefiner(nn.Module):
         with torch.cuda.device(state.device):
             graph = torch.cuda.CUDAGraph()
             with torch.cuda.graph(graph, pool=pool, stream=stream):
-                velocity = self.forward_with_positions(state, audio_ref, positions)
+                velocity = forward(state, audio_ref, positions)
         return RefinerGraph(key, graph, state, audio_ref, positions, velocity)
 
     def clear_cuda_graphs(self) -> None:

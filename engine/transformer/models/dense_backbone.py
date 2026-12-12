@@ -65,6 +65,8 @@ class ViduS3DenseBackbone(nn.Module):
         cp_group: dist.ProcessGroup | None = None,
         bf16_mlps: bool = False,
         cache_caption: bool = False,
+        compile_model: bool = False,
+        compile_mode: str = "max-autotune-no-cudagraphs",
     ) -> None:
         super().__init__()
         if task not in ("avatar", "editing"):
@@ -83,6 +85,8 @@ class ViduS3DenseBackbone(nn.Module):
         self.editing_graph: EditingGraph | None = None
         self.cache_caption = bool(cache_caption)
         self._caption_cache_prompt = None
+        self.compile_mode = compile_mode if compile_model and avatar else None
+        self._compiled_avatar_forward = None
         self.device = torch.device("cuda", device) if isinstance(device, int) else torch.device(device or "cuda")
         if dtype != torch.bfloat16 and not (isinstance(dtype, str) and dtype.lower() == "bf16"):
             raise ValueError("Mini requires BF16 activations")
@@ -387,6 +391,25 @@ class ViduS3DenseBackbone(nn.Module):
         return ViduS3BackboneOutput(video.T.reshape(1, channels, 1, height, width).contiguous())
 
     def forward(self, video, step: int, conditions, cache, video_rope, history_rope, *, write: bool):
+        forward = self.forward_avatar
+        if self.compile_mode is not None and len(cache) == self.sink_chunks + self.window_chunks:
+            c_len = len(conditions[0].caption.key)
+            c_max = len(self.c_embed.y_embedding)
+            if not 1 <= c_len <= c_max:
+                raise ValueError("Prompt length is outside the checkpoint's caption capacity")
+            if c_len >= 2:
+                for cond in conditions:
+                    for tensor in cond.caption:
+                        if 0 not in getattr(tensor, "_dynamo_dynamic_indices", ()):
+                            torch._dynamo.mark_dynamic(tensor, 0, min=2, max=c_max)
+            if self._compiled_avatar_forward is None:
+                self._compiled_avatar_forward = torch.compile(
+                    self.forward_avatar, mode=self.compile_mode, dynamic=False,
+                )
+            forward = self._compiled_avatar_forward
+        return forward(video, step, conditions, cache, video_rope, history_rope, write=write)
+
+    def forward_avatar(self, video, step, conditions, cache, video_rope, history_rope, *, write):
         video = self.patch_embed(video)
         saved = []
         for i, (block, condition) in enumerate(zip(self.vidu_blocks, conditions)):
