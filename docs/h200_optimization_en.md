@@ -199,3 +199,70 @@ Baseline measurements of the upstream **2+2 split on 4 × SM90**:
 | **Quality Fidelity** | Reference | — | **58.85 dB** (vs FP32, algorithmically lossless) | Full HD detail restored |
 
 - **Added switches**: YAML `video_vae.decoder: light | wan22`, `video_vae.optimization: baseline | compile_steady_temporal_channels_last`.
+
+---
+
+## Commit 8: Balanced `halo=3` Sharding for Full Wan2.2 & Realtime Summary — [Final 4-GPU HD Realtime + BF16 Full-VAE Mean Realtime]
+
+> [!IMPORTANT]
+> **Milestone: Final 4-GPU HD Realtime (`+123–131 ms` Margin) & 4-GPU BF16 Full-VAE Mean Realtime**  
+> - **4-GPU FP8 + Full Wan2.2 (`halo=3`)**: **`368.5–377.0 ms`** mean (`378.0 ms` P90, **1.33–1.36× realtime**) — recommended default balancing peak visual detail and generous latency headroom;  
+> - **4-GPU BF16 MLP + Full Wan2.2 (`halo=3`, CPU text)**: **`487.8 ms`** mean (`493.5 ms` P90, `+12.2 ms` headroom), crossing the 500 ms mean realtime threshold without FP8 quantization.
+
+### Design & Rationale
+- In distributed spatial decoding, `halo` sets the latent overlap rows decoded per rank. At `1376 px` height (86 latent rows across 4 GPUs), `halo=4` produces uneven shard heights (`[25, 28, 28, 25]`).
+- Lowering the default `decode_halo` to **3** balances all 4 ranks to exactly **`[26, 26, 26, 26]`**, cutting decode latency and saving ~**1.25 GiB** reserved decoder VRAM. `VIDU_WAN22_DECODE_HALO=4` restores `halo=4` anytime, and Front's compile-cache fingerprint tracks `halo` without invalidating Backbone caches.
+
+### Measured Results (4 × SM90, Full `Wan2.2_VAE.pth`, `halo=3`)
+
+| Metric | `halo=4` (Commit 7) | `halo=3` (Commit 8) | Delta |
+| :--- | ---: | ---: | :--- |
+| **Isolated / Pipeline Decode** | 131.4 ms / 123.5 ms | **122.3 ms / 115.0–117.5 ms** | **-8 to -9 ms (-51%–53% vs baseline)** |
+| **End-to-end 4-GPU FP8 Mean / P90** | 387.8 / 382.4 ms | **368.5–377.0 / 378.0 ms** | **+123–131 ms headroom (1.33–1.36× realtime)** |
+| **Net Peak VRAM/GPU** | 60.6 GiB | **59.8 GiB** | -0.7 GiB |
+| **Seam Quality (`halo=3` vs `halo=4`)** | Reference | **56.76 dB / SSIM 0.99905** | ±16 px seam 53.02 dB, 0.06 gray-level step, imperceptible |
+
+- **Additional Full Wan2.2 (`halo=3`) boundary checks**:
+  - **4-GPU BF16 MLP + Full Wan2.2 `halo=3`** *(CPU text encoding)*: Backbone `157.6 ms` + Refiner `182.4 ms` + VAE `117.2 ms` + Other `30.6 ms` = **`487.8 ms`** (P90 `493.5 ms`, `59.9 GiB`/GPU — meets mean realtime).
+  - **2-GPU FP8 + Full Wan2.2 `halo=3`** *(CPU text encoding)*: VAE `272.3 ms`, Total **`684.0 ms`** (not realtime — use `LightVAE` for 2-GPU realtime).
+- **Added config**: [avatar_mini_serial4_fp8_wan22.yaml](../configs/engine/avatar_mini_serial4_fp8_wan22.yaml); Env `VIDU_WAN22_DECODE_HALO` (default `3`, set `4` to restore).
+
+---
+
+## Realtime-Capable Deployment Matrix (H200 / SM90)
+
+| Recommended Use | Model | GPUs | Precision | Decoder | Total Mean / P90 | Headroom | Net VRAM/GPU | Quality Profile | Config |
+| :--- | :--- | :---: | :--- | :--- | ---: | ---: | ---: | :--- | :--- |
+| **Best Quality + Speed** | Mini | **4** | FP8 | **Full Wan2.2 (`halo=3`)** | **368.5–377.0 / 378.0 ms** | **+123–131 ms** | 59.8 GiB | Sharp HD detail | `avatar_mini_serial4_fp8_wan22.yaml` |
+| Conservative Seam Margin | Mini | **4** | FP8 | Full Wan2.2 (`halo=4`) | **387.8 / 382.4 ms** | +112.2 ms | 60.6 GiB | Visually identical to `halo=3` | Same + `VIDU_WAN22_DECODE_HALO=4` |
+| 4-GPU Pure BF16 HD | Mini | **4** | BF16 MLP | Full Wan2.2 (`halo=3`) | **487.8 / 493.5 ms** | +12.2 ms | 59.9 GiB | No FP8 + Full VAE *(CPU text)* | Disable `fp8_video` |
+| Lowest Latency | Mini | **4** | FP8 | LightVAE | **292.1 / 296.1 ms** | **+207.9 ms** | 61.6 GiB | 1.71× realtime, softer fine detail | `avatar_mini_serial4_fp8.yaml` |
+| 4-GPU BF16 Safe Margin | Mini | **4** | BF16 MLP | LightVAE | **403.1 / 415.0 ms** | +96.9 ms | 61.3 GiB | No FP8 loss | `avatar_mini_serial4.yaml` *(C2–C4 on)* |
+| **Minimum GPUs (2-GPU)** | Mini | **2** | FP8 | LightVAE | **467.8 / 472.7 ms** | +32.2 ms | 62.6 GiB | Only 2 × H200 required | `avatar_mini_serial2_fp8.yaml` |
+| **Flagship Pro Model** | Pro (MoE) | **4** | FP8 | LightVAE | **471.3 / 475.4 ms** | +28.7 ms | 67.0 GiB | 29-layer MoE backbone | `avatar_pro_serial4_fp8.yaml` |
+
+---
+
+## Configuration & Environment Variable Quick Reference
+
+| Type | Name | Default / Values | Purpose | Commit |
+| :--- | :--- | :--- | :--- | :---: |
+| Env | `VIDU_ATTENTION_BACKEND` | `sage` *(default)* / `fa3` | Enable Hopper SM90 FlashAttention-3 | C2 |
+| Env | `VIDU_COMPILE_CACHE` | `1` *(default)* / `0` | Persist role-isolated compile snapshots | C4 |
+| Env | `VIDU_COMPILE_ARTIFACT_DIR` | `~/.cache/vidu-s3/torch-compile-artifacts` | Snapshot directory | C4 |
+| Env | `NCCL_GRAPH_REGISTER` | Auto `0` on `< 2.32.3` | Prevent NCCL / Refiner CUDA Graph IPC errors | C4 |
+| Env | `VIDU_WAN22_DECODE_HALO` | `3` *(default)* / `4` | Set Wan2.2 spatial decode overlap in latent rows | C8 |
+| YAML | `shared_gpus` / `serial_stages` | `false` / `true` | Enable 4-GPU / 2-GPU shared serial execution | C1 |
+| YAML | `transformer.bf16_mlps` / `refiner.bf16_mlps` | `false` / `true` | Dequantize INT8 MLPs to BF16 at load time | C2 |
+| YAML | `transformer.cache_caption` | `false` / `true` | Cache 24-layer caption projections across chunks | C2 |
+| YAML | `lightvae.optimization` | `baseline` / `compile_temporal_channels_last` | LightVAE temporal batching + NHWC + compile | C3 |
+| YAML | `transformer.compile_model` / `refiner.compile_model` | `false` / `true` | Compile steady DiT & Refiner | C4 / C6 |
+| YAML | `transformer.fp8_video` / `refiner.fp8_video` | `false` / `true` | Enable native E4M3 FP8 video projections (incl. Pro MoE) | C5 / C6 |
+| YAML | `video_vae.decoder` / `video_vae.optimization` | `light` or `wan22` / `compile_steady_temporal_channels_last` | Select and accelerate full Wan2.2 decoder | C7 |
+
+### Quick Launch (Recommended: 4-GPU FP8 + Full Wan2.2 HD Realtime)
+
+```bash
+VIDU_ATTENTION_BACKEND=fa3 python -m engine.apps.video_server   --config configs/engine/avatar_mini_serial4_fp8_wan22.yaml
+```
+*(Prefix with `VIDU_WAN22_DECODE_HALO=4` to restore `halo=4`.)*

@@ -7,7 +7,16 @@ import pytest
 import torch
 from torch import nn
 
-from engine.video_vae.wvae.wan2_2 import CausalConv3d, Resample, Upsample, WanVAE_
+from engine.video_vae.wvae.wan2_2 import (
+    CausalConv3d,
+    Resample,
+    Upsample,
+    WAN22_DECODE_HALO_ENV,
+    Wan2_2_VAE,
+    WanVAE_,
+    _cache_tail,
+    resolve_wan22_decode_halo,
+)
 from engine.video_vae.wvae.wvae_processor import WVAEProcessor
 
 
@@ -105,7 +114,7 @@ def test_resample_cache_transitions_compile_as_full_graph(monkeypatch):
         (False, "compile_steady_temporal_channels_last"),
     ],
 )
-def test_processor_scopes_b2_to_full_decoder(light, optimization):
+def test_processor_scopes_b2_to_full_decoder(light, optimization, capsys):
     b2 = optimization == "compile_steady_temporal_channels_last"
     optimized = optimization != "baseline"
     conv = CausalConv3d(2, 4, 3, padding=1)
@@ -122,13 +131,14 @@ def test_processor_scopes_b2_to_full_decoder(light, optimization):
     with (
         patch("torch.distributed.is_initialized", return_value=True),
         patch("torch.distributed.get_rank", return_value=0),
-        patch.object(processor, "_build_model", return_value=SimpleNamespace(model=model)),
+        patch.object(processor, "_build_model", return_value=SimpleNamespace(model=model, decode_halo=3)),
         patch.object(torch.backends, "cudnn", SimpleNamespace(benchmark=False, benchmark_limit=0)),
         patch("torch.compile") as compile_model,
     ):
         processor.initialize()
         assert torch.backends.cudnn.benchmark is optimized
 
+    assert ("Wan2.2 VAE decode_halo=3" in capsys.readouterr().out) is not light
     assert model.stream_temporal_batch is optimized
     assert conv.padding == ((0, 1, 1) if b2 else (0, 0, 0))
     assert getattr(conv, "_channels_last_3d_activation", False) is b2
@@ -190,6 +200,49 @@ def test_front_selects_decoder_without_resolving_light_weights(monkeypatch):
     assert default.use_light_decoder
     assert default.optimization == "baseline"
     assert default.studentPath.name == "decoder.safetensors"
+
+
+def test_decode_halo_defaults_and_overrides(monkeypatch):
+    monkeypatch.delenv(WAN22_DECODE_HALO_ENV, raising=False)
+    assert resolve_wan22_decode_halo() == 3
+    monkeypatch.setenv(WAN22_DECODE_HALO_ENV, " \t ")
+    assert resolve_wan22_decode_halo() == 3
+    monkeypatch.setenv(WAN22_DECODE_HALO_ENV, " 4 ")
+    assert resolve_wan22_decode_halo() == 4
+
+    with patch("engine.video_vae.wvae.wan2_2._video_vae", return_value=nn.Identity()):
+        assert Wan2_2_VAE(device="cpu").decode_halo == 4
+        assert Wan2_2_VAE(device="cpu", decode_halo=0).decode_halo == 0
+
+    monkeypatch.setenv(WAN22_DECODE_HALO_ENV, "invalid")
+    assert resolve_wan22_decode_halo(3) == 3
+
+
+@pytest.mark.parametrize("value", ["-1", "abc", "3.5", "1_0"])
+def test_decode_halo_rejects_invalid_environment(monkeypatch, value):
+    monkeypatch.setenv(WAN22_DECODE_HALO_ENV, value)
+    with pytest.raises(ValueError, match=WAN22_DECODE_HALO_ENV):
+        resolve_wan22_decode_halo()
+
+
+@pytest.mark.parametrize("value", [True, -1, 3.5, "4"])
+def test_decode_halo_rejects_invalid_override(value):
+    with pytest.raises(ValueError, match="decode_halo"):
+        resolve_wan22_decode_halo(value)
+
+
+def test_balanced_decode_slice_respects_halo(monkeypatch):
+    monkeypatch.delenv(WAN22_DECODE_HALO_ENV, raising=False)
+    with patch("engine.video_vae.wvae.wan2_2._video_vae", return_value=nn.Identity()):
+        vae = Wan2_2_VAE(device="cpu")
+
+    def lengths(halo=None):
+        cuts = [vae._dist_decode_slice(86, 4, rank, halo=halo, balance=True) for rank in range(4)]
+        assert sum(cut[2] for cut in cuts) == 86
+        return [end - start for _, _, _, _, start, end in cuts]
+
+    assert lengths() == [26, 26, 26, 26]
+    assert lengths(4) == [27, 28, 28, 27]
 
 
 @pytest.mark.parametrize("layout", [torch.contiguous_format, torch.channels_last_3d])

@@ -199,3 +199,70 @@
 | **画质保真度** | 基准 | — | **58.85 dB**（相对 FP32，算法无损） | 完整恢复高清细节 |
 
 - **新增开关**：YAML `video_vae.decoder: light | wan22`、`video_vae.optimization: baseline | compile_steady_temporal_channels_last`。
+
+---
+
+## Commit 8：Wan2.2 默认均衡切分（`halo=3`）与全配置实时总览——【4 卡高清实时最终形态 + BF16 原版 VAE 跨入实时线】
+
+> [!IMPORTANT]
+> **里程碑：4 卡高清实时余量推高至 `+123–131 ms`；4 卡纯 BF16 + 原版 Wan2.2 均值亦跨入实时门槛**  
+> - **4 卡 FP8 + 原版 Wan2.2（`halo=3`）**：端到端 **`368.5–377.0 ms`**（P90 `378.0 ms`，**1.33–1.36× 实时**），画质与速度兼得的最佳推荐配置；  
+> - **4 卡纯 BF16 MLP + 原版 Wan2.2（`halo=3`，CPU 文本）**：均值 **`487.8 ms`**（P90 `493.5 ms`，余量 `+12.2 ms`），均值吞吐首次达到无 FP8 + 原版 VAE 4 卡实时线。
+
+### 思路与原理
+- 分布式空间解码中，`halo` 控制每张卡向相邻分片多解码的 latent 重叠行数。在 `1376 px` 高度（86 行 latent）做 4 卡切分时，原版 `halo=4` 导致各卡负载不均（`[25, 28, 28, 25]`）。
+- 将默认 `decode_halo` 调整为 **3** 后，4 卡实际解码高度精确均衡为 **`[26, 26, 26, 26]`**，同时降低约 **1.25 GiB** 解码保留显存；提供环境变量 `VIDU_WAN22_DECODE_HALO=4` 随时一键切回 `halo=4`，并将 `halo` 写入 Front 编译缓存指纹（不牵连 Backbone 重编）。
+
+### 实测数据（4 × SM90，原版 `Wan2.2_VAE.pth`，`halo=3`）
+
+| 对比项 | `halo=4` (Commit 7) | `halo=3` (Commit 8) | 变化 |
+| :--- | ---: | ---: | :--- |
+| **单模块解码 / 流水线实测** | 131.4 ms / 123.5 ms | **122.3 ms / 115.0–117.5 ms** | **再降 ~8–9 ms（较原版累计 -51%～53%）** |
+| **端到端 4 卡 FP8 均值 / P90** | 387.8 / 382.4 ms | **368.5–377.0 / 378.0 ms** | **+123～131 ms 余量（1.33–1.36× 实时）** |
+| **整机单卡净显存峰值** | 60.6 GiB | **59.8 GiB** | 降低 ~0.7 GiB |
+| **接缝画质（`halo=3` vs `halo=4`）** | 基准 | 整帧 **56.76 dB / SSIM 0.99905** | 接缝 ±16 px 53.02 dB，行亮度跳变 0.06 灰阶，肉眼不可见 |
+
+- **补充实测（原版 Wan2.2 `halo=3` 的精度与卡数边界）**：
+  - **4 卡纯 BF16 MLP + 原版 Wan2.2 `halo=3`** *(T5Gemma 放 CPU)*：Backbone `157.6 ms` + Refiner `182.4 ms` + VAE `117.2 ms` + Other `30.6 ms` = **`487.8 ms`**（P90 `493.5 ms`，单卡净峰值 `59.9 GiB`，均值跨入 500 ms 实时线）。
+  - **2 卡 FP8 + 原版 Wan2.2 `halo=3`** *(T5Gemma 放 CPU)*：VAE `272.3 ms`，整块 **`684.0 ms`**（无法实时，2 卡实时场景请使用 `LightVAE`）。
+- **新增配置**：[avatar_mini_serial4_fp8_wan22.yaml](../configs/engine/avatar_mini_serial4_fp8_wan22.yaml)；环境变量 `VIDU_WAN22_DECODE_HALO`（默认 `3`，可设 `4`）。
+
+---
+
+## 所有可实时配置总览（H200 / SM90）
+
+| 推荐场景 | 模型 | 卡数 | 精度 | 解码器 | 整块均值 / P90 | 实时余量 | 单卡净显存 | 画质定位 | 配置文件 |
+| :--- | :--- | :---: | :--- | :--- | ---: | ---: | ---: | :--- | :--- |
+| **画质 + 速度首选** | Mini | **4** | FP8 | **原版 Wan2.2 (`halo=3`)** | **368.5–377.0 / 378.0 ms** | **+123–131 ms** | 59.8 GiB | 高清锐利，细节最佳 | `avatar_mini_serial4_fp8_wan22.yaml` |
+| 保守零接缝余量 | Mini | **4** | FP8 | 原版 Wan2.2 (`halo=4`) | **387.8 / 382.4 ms** | +112.2 ms | 60.6 GiB | 与 `halo=3` 肉眼一致 | 同上 + `VIDU_WAN22_DECODE_HALO=4` |
+| 4 卡纯 BF16 高清 | Mini | **4** | BF16 MLP | 原版 Wan2.2 (`halo=3`) | **487.8 / 493.5 ms** | +12.2 ms | 59.9 GiB | 无 FP8 损失 + 原版 VAE *(CPU 文本)* | 关闭 `fp8_video` |
+| 极致低延迟 | Mini | **4** | FP8 | LightVAE | **292.1 / 296.1 ms** | **+207.9 ms** | 61.6 GiB | 1.71× 实时，高频略软 | `avatar_mini_serial4_fp8.yaml` |
+| 4 卡纯 BF16 稳妥实时 | Mini | **4** | BF16 MLP | LightVAE | **403.1 / 415.0 ms** | +96.9 ms | 61.3 GiB | 无 FP8 损失 | `avatar_mini_serial4.yaml` *(开 C2–C4)* |
+| **最低卡数（2 卡实时）** | Mini | **2** | FP8 | LightVAE | **467.8 / 472.7 ms** | +32.2 ms | 62.6 GiB | 仅需 2 张 H200 | `avatar_mini_serial2_fp8.yaml` |
+| **大模型 Pro 实时** | Pro (MoE) | **4** | FP8 | LightVAE | **471.3 / 475.4 ms** | +28.7 ms | 67.0 GiB | 29 层 MoE 主干 | `avatar_pro_serial4_fp8.yaml` |
+
+---
+
+## 环境变量与关键开关速查
+
+| 类型 | 名称 | 默认值 / 可选值 | 作用 | 引入 Commit |
+| :--- | :--- | :--- | :--- | :---: |
+| Env | `VIDU_ATTENTION_BACKEND` | `sage` *(默认)* / `fa3` | 启用 Hopper SM90 FlashAttention-3 | C2 |
+| Env | `VIDU_COMPILE_CACHE` | `1` *(默认)* / `0` | 开启/关闭分角色编译缓存持久化 | C4 |
+| Env | `VIDU_COMPILE_ARTIFACT_DIR` | `~/.cache/vidu-s3/torch-compile-artifacts` | 指定编译缓存目录 | C4 |
+| Env | `NCCL_GRAPH_REGISTER` | `< 2.32.3` 自动设 `0` | 避免旧版 NCCL 与 Refiner CUDA Graph 冲突 | C4 |
+| Env | `VIDU_WAN22_DECODE_HALO` | `3` *(默认)* / `4` | 调整原版 Wan2.2 解码空间重叠宽度 | C8 |
+| YAML | `shared_gpus` / `serial_stages` | `false` / `true` | 开启 4 卡 / 2 卡共享串行调度 | C1 |
+| YAML | `transformer.bf16_mlps` / `refiner.bf16_mlps` | `false` / `true` | 启动时反量化 INT8 MLP 为 BF16 | C2 |
+| YAML | `transformer.cache_caption` | `false` / `true` | 跨 chunk 缓存 24 层文本分支 | C2 |
+| YAML | `lightvae.optimization` | `baseline` / `compile_temporal_channels_last` | LightVAE 时间批处理 + NHWC + 编译 | C3 |
+| YAML | `transformer.compile_model` / `refiner.compile_model` | `false` / `true` | 开启稳态 DiT 与 Refiner 编译 | C4 / C6 |
+| YAML | `transformer.fp8_video` / `refiner.fp8_video` | `false` / `true` | 开启原生 E4M3 FP8 视频投影（含 Pro MoE） | C5 / C6 |
+| YAML | `video_vae.decoder` / `video_vae.optimization` | `light` 或 `wan22` / `compile_steady_temporal_channels_last` | 切换并加速原版 Wan2.2 解码器 | C7 |
+
+### 快速启动（推荐：4 卡 FP8 + 原版 Wan2.2 高清实时）
+
+```bash
+VIDU_ATTENTION_BACKEND=fa3 python -m engine.apps.video_server   --config configs/engine/avatar_mini_serial4_fp8_wan22.yaml
+```
+*(如需切回 `halo=4`，在命令前追加 `VIDU_WAN22_DECODE_HALO=4` 即可。)*

@@ -125,6 +125,8 @@ class WVAEProcessor:
             dist.init_process_group(backend="nccl", device_id=torch.device(local_rank))
         self.device = f"cuda:{int(os.environ.get('LOCAL_RANK', dist.get_rank()))}"
         self.model = self._build_model(self.dtype, torch.device(self.device), self.parallel)
+        if not self.use_light_decoder and not self.encoder_only and dist.get_rank() == 0:
+            print(f"Wan2.2 VAE decode_halo={self.model.decode_halo}", flush=True)
         if self.optimization != "baseline":
             model = self.model.model
             decoder = model.decoder

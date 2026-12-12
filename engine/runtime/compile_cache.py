@@ -52,6 +52,10 @@ class CompileArtifactCache:
             "attention_backend": os.environ.get("VIDU_ATTENTION_BACKEND", "sage"),
             "dynamic_caption_strategy": "mark_dynamic_v1",
         }
+        if role != "backbone":
+            from ..video_vae.wvae.wan2_2 import resolve_wan22_decode_halo
+
+            self.identity["wan22_decode_halo"] = resolve_wan22_decode_halo()
         key = hashlib.sha256(json.dumps(self.identity, sort_keys=True).encode()).hexdigest()
         default = Path.home() / ".cache" / "vidu-s3" / "torch-compile-artifacts"
         base = Path(os.environ.get("VIDU_COMPILE_ARTIFACT_DIR", str(default))).expanduser()

@@ -4,6 +4,7 @@
 # Modified by Shengshu Vidu S team for safetensors loading, distributed/tiled
 # processing, streaming VAE processing and inference optimizations.
 import logging
+import os
 import zipfile
 from dataclasses import dataclass
 from contextlib import nullcontext
@@ -19,8 +20,28 @@ from safetensors.torch import load_file
 from .base import BaseVaeModule
 
 CACHE_T = 2
+DEFAULT_WAN22_DECODE_HALO = 3
+WAN22_DECODE_HALO_ENV = "VIDU_WAN22_DECODE_HALO"
 # Maximum per-rank area including the halo before switching to tiled encoding.
 _IMAGE_CHUNK_MAX_PIXELS = 1376 * 224
+
+
+def resolve_wan22_decode_halo(explicit_halo: int | None = None) -> int:
+    """Resolve the non-negative latent overlap from arguments or the environment."""
+    if explicit_halo is None:
+        value = os.environ.get(WAN22_DECODE_HALO_ENV, "").strip()
+        if not value:
+            return DEFAULT_WAN22_DECODE_HALO
+        if value.removeprefix("+").isdecimal():
+            try:
+                return int(value)
+            except ValueError:
+                pass
+        raise ValueError(f"{WAN22_DECODE_HALO_ENV} requires a non-negative integer, got {value!r}")
+
+    if type(explicit_halo) is not int or explicit_halo < 0:
+        raise ValueError(f"decode_halo (or {WAN22_DECODE_HALO_ENV}) requires a non-negative integer")
+    return explicit_halo
 
 
 @dataclass
@@ -1075,7 +1096,7 @@ class Wan2_2_VAE(BaseVaeModule):
             raise ValueError("single_image_encode_max_pixels must be a positive integer")
         self.single_image_encode_max_pixels = single_image_encode_max_pixels
         self._single_image_direct_oom_shapes = set()
-        self.decode_halo = int(kwargs.get("decode_halo", 4))
+        self.decode_halo = resolve_wan22_decode_halo(kwargs.get("decode_halo"))
         self.encode_halo = int(kwargs.get("encode_halo", 4))
 
         self.tile_sample_min_height = tile_sample_min_height
@@ -1748,7 +1769,8 @@ class Wan2_2_VAE(BaseVaeModule):
         The encoder and decoder use different receptive fields. With
         balance=True, shard sizes account for the halo on each rank."""
         if halo is None:
-            halo = int(getattr(self, "decode_halo", 4))
+            halo = getattr(self, "decode_halo", None)
+        halo = resolve_wan22_decode_halo(halo)
         sizes = self._split_sizes(total_len, world_size, halo if balance else None)
         start = sum(sizes[:cur_rank])
         chunk = sizes[cur_rank]

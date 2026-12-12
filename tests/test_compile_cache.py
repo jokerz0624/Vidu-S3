@@ -112,3 +112,29 @@ def test_nccl_registration_guard(monkeypatch, version, expected):
     monkeypatch.setattr(nccl_compat, "_runtime_nccl_version", lambda: version)
     nccl_compat.configure_nccl_graph_registration()
     assert nccl_compat.os.environ.get("NCCL_GRAPH_REGISTER") == expected
+
+
+def test_decode_halo_changes_only_non_backbone_identity(monkeypatch, cache_environment):
+    name = "VIDU_WAN22_DECODE_HALO"
+    monkeypatch.delenv(name, raising=False)
+    backbone = CompileArtifactCache("backbone", cache_environment)
+    previous = {}
+    for role in ("front", "video_vae"):
+        cache = CompileArtifactCache(role, cache_environment)
+        assert cache.identity["wan22_decode_halo"] == 3
+        previous[role] = cache.path
+
+    monkeypatch.setenv(name, "4")
+    for role, path in previous.items():
+        cache = CompileArtifactCache(role, cache_environment)
+        assert cache.identity["wan22_decode_halo"] == 4
+        assert cache.path != path
+    assert CompileArtifactCache("backbone", cache_environment).path == backbone.path
+
+    monkeypatch.setenv(name, "invalid")
+    unchanged = CompileArtifactCache("backbone", cache_environment)
+    assert unchanged.identity == backbone.identity
+    assert unchanged.path == backbone.path
+    assert "wan22_decode_halo" not in unchanged.identity
+    with pytest.raises(ValueError, match=name):
+        CompileArtifactCache("front", cache_environment)
