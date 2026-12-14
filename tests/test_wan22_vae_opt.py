@@ -105,18 +105,20 @@ def test_resample_cache_transitions_compile_as_full_graph(monkeypatch):
 
 
 @pytest.mark.parametrize(
-    "light, optimization",
+    "light, optimization, world_size",
     [
-        (False, "baseline"),
-        (True, "baseline"),
-        (True, "temporal_channels_last"),
-        (True, "compile_temporal_channels_last"),
-        (False, "compile_steady_temporal_channels_last"),
+        (False, "baseline", 4),
+        (True, "baseline", 4),
+        (True, "temporal_channels_last", 4),
+        (True, "compile_temporal_channels_last", 4),
+        (True, "compile_temporal_channels_last", 2),
+        (False, "compile_steady_temporal_channels_last", 4),
     ],
 )
-def test_processor_scopes_b2_to_full_decoder(light, optimization, capsys):
+def test_processor_scopes_b2_to_full_decoder(light, optimization, world_size, capsys):
     b2 = optimization == "compile_steady_temporal_channels_last"
     optimized = optimization != "baseline"
+    compiled = b2 or optimization == "compile_temporal_channels_last"
     conv = CausalConv3d(2, 4, 3, padding=1)
     plain = nn.Conv3d(4, 4, 3)
     upsample = Upsample(scale_factor=2)
@@ -131,6 +133,7 @@ def test_processor_scopes_b2_to_full_decoder(light, optimization, capsys):
     with (
         patch("torch.distributed.is_initialized", return_value=True),
         patch("torch.distributed.get_rank", return_value=0),
+        patch("torch.distributed.get_world_size", return_value=world_size),
         patch.object(processor, "_build_model", return_value=SimpleNamespace(model=model, decode_halo=3)),
         patch.object(torch.backends, "cudnn", SimpleNamespace(benchmark=False, benchmark_limit=0)),
         patch("torch.compile") as compile_model,
@@ -147,13 +150,10 @@ def test_processor_scopes_b2_to_full_decoder(light, optimization, capsys):
     assert not encoder.weight.is_contiguous(memory_format=torch.channels_last_3d)
     for layer in (conv, plain):
         assert layer.weight.is_contiguous(memory_format=torch.channels_last_3d) is optimized
-    if b2:
+    if compiled:
         compile_model.assert_called_once_with(original_forward, mode="default")
         assert model._stream_steady_decoder is compile_model.return_value
         assert decoder.forward == original_forward
-    elif optimization == "compile_temporal_channels_last":
-        compile_model.assert_called_once_with(original_forward, mode="default")
-        assert decoder.forward is compile_model.return_value
     else:
         compile_model.assert_not_called()
 

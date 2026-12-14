@@ -141,10 +141,9 @@ class WVAEProcessor:
                 elif compile_steady and isinstance(module, Upsample):
                     module._native_bf16 = True
             model.stream_temporal_batch = True
-            if compile_steady:
+            # Keep post-reset single-frame decode eager across all world sizes; compile steady T=3 only.
+            if compile_steady or self.optimization == "compile_temporal_channels_last":
                 model._stream_steady_decoder = torch.compile(decoder.forward, mode="default")
-            elif self.optimization == "compile_temporal_channels_last":
-                decoder.forward = torch.compile(decoder.forward, mode="default")
 
     def sleep(self) -> None:
         start = time.time()

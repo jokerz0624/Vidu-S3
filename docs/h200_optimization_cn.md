@@ -86,7 +86,7 @@
 
 ### 思路与原理
 - 原版 `decode_streaming_chunk` 在稳态块（3 个 latent 时间步）仍用 Python 循环逐帧调用 3 次解码器。
-- 新增 `lightvae.optimization: compile_temporal_channels_last`，合并三项优化：① 稳态 3 个时间步一次性批处理送入解码器，减少 3× 调度与缓存读写；② 所有 `Conv3d` 权重预转为 `channels_last_3d`（NDHWC）并启用 cuDNN benchmark；③ 使用 `torch.compile(mode="default")` 融合算子。
+- 新增 `lightvae.optimization: compile_temporal_channels_last`，合并三项优化：① 稳态 3 个时间步一次性批处理送入解码器，减少 3× 调度与缓存读写；② 所有 `Conv3d` 权重预转为 `channels_last_3d`（NDHWC）并启用 cuDNN benchmark；③ 仅对稳态 `T=3` 路径（`_stream_steady_decoder`）启用 `torch.compile(mode="default")` 融合算子，首播及切参考图后的 `chunk 0`（`4×T=1` 缓存重置路径）在 4 卡与 2 卡下统一保留 Eager，避免首块 Inductor 数值色偏且稳态零掉速。
 
 ### 实测数据（4 × SM90）
 
