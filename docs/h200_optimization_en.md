@@ -86,7 +86,7 @@ Baseline measurements of the upstream **2+2 split on 4 × SM90**:
 
 ### Design & Rationale
 - Upstream `decode_streaming_chunk` loops over the 3 steady temporal latent steps one by one in Python.
-- `lightvae.optimization: compile_temporal_channels_last` combines three clean wins: (1) batch all 3 steady temporal steps into one `decoder(...)` call; (2) pre-convert `Conv3d` weights to `channels_last_3d` (NDHWC) with cuDNN benchmark; (3) apply `torch.compile(mode="default")` only to the steady `T=3` path (`_stream_steady_decoder`), keeping post-reset `chunk 0` (`4×T=1`) eager across both 4-GPU and 2-GPU layouts to prevent first-chunk color corruption with zero steady-state slowdown.
+- `lightvae.optimization: compile_temporal_channels_last` combines three clean wins: (1) batch all 3 steady temporal steps into one `decoder(...)` call; (2) enable the B2 layout (native spatial padding and `channels_last_3d` weights/activations on `CausalConv3d`, native BF16 `Upsample`) with cuDNN benchmark, eliminating 2-GPU/4-GPU non-deterministic Inductor drift on steady full-cache spatial-only `F.pad` while further reducing decode latency; (3) apply `torch.compile(mode="default")` only to the steady `T=3` path (`_stream_steady_decoder`), keeping post-reset `chunk 0` (`4×T=1`) eager across both 4-GPU and 2-GPU layouts to prevent first-chunk color corruption with zero steady-state slowdown.
 
 ### Measured Results (4 × SM90)
 
@@ -255,7 +255,7 @@ Baseline measurements of the upstream **2+2 split on 4 × SM90**:
 | YAML | `shared_gpus` / `serial_stages` | `false` / `true` | Enable 4-GPU / 2-GPU shared serial execution | C1 |
 | YAML | `transformer.bf16_mlps` / `refiner.bf16_mlps` | `false` / `true` | Dequantize INT8 MLPs to BF16 at load time | C2 |
 | YAML | `transformer.cache_caption` | `false` / `true` | Cache 24-layer caption projections across chunks | C2 |
-| YAML | `lightvae.optimization` | `baseline` / `compile_temporal_channels_last` | LightVAE temporal batching + NHWC + compile | C3 |
+| YAML | `lightvae.optimization` | `baseline` / `compile_temporal_channels_last` | LightVAE temporal batching + B2 layout + steady compile | C3 |
 | YAML | `transformer.compile_model` / `refiner.compile_model` | `false` / `true` | Compile steady DiT & Refiner | C4 / C6 |
 | YAML | `transformer.fp8_video` / `refiner.fp8_video` | `false` / `true` | Enable native E4M3 FP8 video projections (incl. Pro MoE) | C5 / C6 |
 | YAML | `video_vae.decoder` / `video_vae.optimization` | `light` or `wan22` / `compile_steady_temporal_channels_last` | Select and accelerate full Wan2.2 decoder | C7 |

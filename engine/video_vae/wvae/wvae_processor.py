@@ -132,17 +132,20 @@ class WVAEProcessor:
             decoder = model.decoder
             torch.backends.cudnn.benchmark = True
             torch.backends.cudnn.benchmark_limit = 10
-            compile_steady = self.optimization == _WAN22_STEADY_OPTIMIZATION
+            compiled = self.optimization in (
+                _WAN22_STEADY_OPTIMIZATION,
+                "compile_temporal_channels_last",
+            )
             for module in decoder.modules():
-                if compile_steady and isinstance(module, CausalConv3d):
+                if compiled and isinstance(module, CausalConv3d):
                     module.enable_native_spatial_padding_and_channels_last()
                 elif isinstance(module, torch.nn.Conv3d):
                     module.weight.data = module.weight.data.contiguous(memory_format=torch.channels_last_3d)
-                elif compile_steady and isinstance(module, Upsample):
+                elif compiled and isinstance(module, Upsample):
                     module._native_bf16 = True
             model.stream_temporal_batch = True
             # Keep post-reset single-frame decode eager across all world sizes; compile steady T=3 only.
-            if compile_steady or self.optimization == "compile_temporal_channels_last":
+            if compiled:
                 model._stream_steady_decoder = torch.compile(decoder.forward, mode="default")
 
     def sleep(self) -> None:

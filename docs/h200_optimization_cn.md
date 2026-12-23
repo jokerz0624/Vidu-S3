@@ -86,7 +86,7 @@
 
 ### 思路与原理
 - 原版 `decode_streaming_chunk` 在稳态块（3 个 latent 时间步）仍用 Python 循环逐帧调用 3 次解码器。
-- 新增 `lightvae.optimization: compile_temporal_channels_last`，合并三项优化：① 稳态 3 个时间步一次性批处理送入解码器，减少 3× 调度与缓存读写；② 所有 `Conv3d` 权重预转为 `channels_last_3d`（NDHWC）并启用 cuDNN benchmark；③ 仅对稳态 `T=3` 路径（`_stream_steady_decoder`）启用 `torch.compile(mode="default")` 融合算子，首播及切参考图后的 `chunk 0`（`4×T=1` 缓存重置路径）在 4 卡与 2 卡下统一保留 Eager，避免首块 Inductor 数值色偏且稳态零掉速。
+- 新增 `lightvae.optimization: compile_temporal_channels_last`，合并三项优化：① 稳态 3 个时间步一次性批处理送入解码器，减少 3× 调度与缓存读写；② 同步启用 B2 布局（`CausalConv3d` 原生空间 padding + `channels_last_3d` 权重/激活、原生 BF16 `Upsample`）与 cuDNN benchmark，消除稳态 `T=3` 满缓存后纯空间 `F.pad + channels_last_3d` 在 Inductor 下的 2 卡/4 卡非确定性数值漂移并进一步降耗时；③ 仅对稳态 `T=3` 路径（`_stream_steady_decoder`）启用 `torch.compile(mode="default")` 融合算子，首播及切参考图后的 `chunk 0`（`4×T=1` 缓存重置路径）在 4 卡与 2 卡下统一保留 Eager，避免首块 Inductor 数值色偏且稳态零掉速。
 
 ### 实测数据（4 × SM90）
 
@@ -255,7 +255,7 @@
 | YAML | `shared_gpus` / `serial_stages` | `false` / `true` | 开启 4 卡 / 2 卡共享串行调度 | C1 |
 | YAML | `transformer.bf16_mlps` / `refiner.bf16_mlps` | `false` / `true` | 启动时反量化 INT8 MLP 为 BF16 | C2 |
 | YAML | `transformer.cache_caption` | `false` / `true` | 跨 chunk 缓存 24 层文本分支 | C2 |
-| YAML | `lightvae.optimization` | `baseline` / `compile_temporal_channels_last` | LightVAE 时间批处理 + NHWC + 编译 | C3 |
+| YAML | `lightvae.optimization` | `baseline` / `compile_temporal_channels_last` | LightVAE 时间批处理 + B2 布局 + 稳态编译 | C3 |
 | YAML | `transformer.compile_model` / `refiner.compile_model` | `false` / `true` | 开启稳态 DiT 与 Refiner 编译 | C4 / C6 |
 | YAML | `transformer.fp8_video` / `refiner.fp8_video` | `false` / `true` | 开启原生 E4M3 FP8 视频投影（含 Pro MoE） | C5 / C6 |
 | YAML | `video_vae.decoder` / `video_vae.optimization` | `light` 或 `wan22` / `compile_steady_temporal_channels_last` | 切换并加速原版 Wan2.2 解码器 | C7 |

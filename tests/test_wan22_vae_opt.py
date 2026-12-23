@@ -115,10 +115,13 @@ def test_resample_cache_transitions_compile_as_full_graph(monkeypatch):
         (False, "compile_steady_temporal_channels_last", 4),
     ],
 )
-def test_processor_scopes_b2_to_full_decoder(light, optimization, world_size, capsys):
-    b2 = optimization == "compile_steady_temporal_channels_last"
+def test_processor_enables_b2_for_compiled_decoders(light, optimization, world_size, capsys):
     optimized = optimization != "baseline"
-    compiled = b2 or optimization == "compile_temporal_channels_last"
+    compiled = optimization in (
+        "compile_steady_temporal_channels_last",
+        "compile_temporal_channels_last",
+    )
+    b2 = compiled
     conv = CausalConv3d(2, 4, 3, padding=1)
     plain = nn.Conv3d(4, 4, 3)
     upsample = Upsample(scale_factor=2)
