@@ -72,4 +72,5 @@ refiner:
   dtype: bf16
   bf16_mlps: true
   fp8_video: true
+  fp8_attention: true
   compile_model: true

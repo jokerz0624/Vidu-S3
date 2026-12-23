@@ -275,6 +275,32 @@
 
 ---
 
+## Commit 11：Refiner 极简 Per-Head FP8 FlashAttention-3——【2 卡实时压入 386.2 ms，余量翻倍+】
+
+> [!IMPORTANT]
+> **里程碑：2 卡 `serial2` 实时稳态压至 `386.17 ms`（P90 `387.13 ms`，`+113.8 ms` 余量，`1.30×` 实时）**  
+> 在 Commit 9 + Commit 10 的无损加速基础上，仅对 2 卡方案的 Refiner 开启极简 per-head FP8 FA3（4 卡高清配置保持关闭以维持纯无损），2 卡整块实时余量从 `+32.2 ms` 扩大到 **`+113.8 ms`**（抗抖动余量提升 3.5×），同时保持 12 秒真实视频 **PSNR `39.35 dB` / SSIM `0.9914`**。
+
+### 思路与原理
+- **按角色精准启用（仅 Refiner）**：Backbone 序列较短，FP8 注意力几乎无净收益；仅 Refiner（`16,539 tokens`）在 Hopper SM90 上收益显著。
+- **极简零断图接入（`engine/transformer/triton_ops/fa3_quantize.py`）**：使用 2-pass Triton `quantize_per_head` 将 Q/K/V 按 head 动态量化为 E4M3 FP8 并直接调用标准 FA3（`splits=1`，不引入 Hadamard 核，不依赖重编 `splits` 版 FA3 wheel），封装为 `@torch.library.custom_op("vidu::fa3_fp8_fast_nhd")` + `register_fake`，在 `torch.compile(max-autotune-no-cudagraphs)` 与 Refiner 原生 CUDA Graph 下零断图（`graph_breaks={}`）。
+- **画质取舍验证**：12 秒 289 帧闭环数字人实测表明，在 per-head 量化口径下 Hadamard 相对极简 Naive 仅高 `+0.15 dB`（`39.50 vs 39.35 dB`），肉眼几乎不可分辨，因此工程上优先采用最简洁、零额外依赖的实现。
+
+### 实测数据（2 × SM90，`serial2`，Mini FP8 + FA3 + LightVAE `fastpath_graph`）
+
+| 指标（chunks 8..23 稳态） | 原 2 卡基线（C5） | **C9 + C10 + C11（本提交）** | 变化 |
+| :--- | ---: | ---: | ---: |
+| **Backbone (3 步, Opt 3b)** | 193.6 ms | **173.55 ms**（中位 173.13） | **`-20.1 ms`** |
+| **Refiner (1 步, 极简 FP8 FA3)** | 185.0 ms | **167.31 ms**（中位 167.42） | **`-17.7 ms`** |
+| **LightVAE (`fastpath_graph`)** | 60.3 ms *(旧基线)* | **18.19 ms**（中位 18.19） | **`-42.1 ms`** *(较 B2 新基线 `-5.26 ms`)* |
+| **非核心链路固定开销** | 28.9 ms | **27.11 ms** | — |
+| **整块均值 / 中位 / P90** | 467.8 / — / 472.7 ms | **386.17 / 385.42 / 387.13 ms** | **`-81.6 ms`（`+113.8 ms` 余量，`1.30×` 实时）** |
+| **画质（12s 真实闭环 vs BF16 FA3）** | 基准 | **PSNR `39.35 dB` / SSIM `0.9914`** | 肉眼基本不可分辨 |
+
+- **新增开关**：YAML `refiner.fp8_attention`（默认 `false`，需 `VIDU_ATTENTION_BACKEND=fa3`）；仅在 `avatar_mini_serial2_fp8.yaml` 中默认开启，4 卡配置保持 `false`（纯无损）。
+
+---
+
 ## 所有可实时配置总览（H200 / SM90）
 
 | 推荐场景 | 模型 | 卡数 | 精度 | 解码器 | 整块均值 / P90 | 实时余量 | 单卡净显存 | 画质定位 | 配置文件 |
@@ -284,7 +310,7 @@
 | 4 卡纯 BF16 高清 | Mini | **4** | BF16 MLP | 原版 Wan2.2 (`halo=3`) | **487.8 / 493.5 ms** | +12.2 ms | 59.9 GiB | 无 FP8 损失 + 原版 VAE *(CPU 文本)* | 关闭 `fp8_video` |
 | 极致低延迟 | Mini | **4** | FP8 | LightVAE | **292.1 / 296.1 ms** | **+207.9 ms** | 61.6 GiB | 1.71× 实时，高频略软 | `avatar_mini_serial4_fp8.yaml` |
 | 4 卡纯 BF16 稳妥实时 | Mini | **4** | BF16 MLP | LightVAE | **403.1 / 415.0 ms** | +96.9 ms | 61.3 GiB | 无 FP8 损失 | `avatar_mini_serial4.yaml` *(开 C2–C4)* |
-| **最低卡数（2 卡实时）** | Mini | **2** | FP8 | LightVAE | **467.8 / 472.7 ms** | +32.2 ms | 62.6 GiB | 仅需 2 张 H200 | `avatar_mini_serial2_fp8.yaml` |
+| **最低卡数（2 卡实时）** | Mini | **2** | FP8 + Refiner FP8 Attn | LightVAE (`fastpath_graph`) | **386.2 / 387.1 ms** | **+113.8 ms** | 62.6 GiB | 2 卡 `1.30×` 实时（PSNR `39.35 dB`） | `avatar_mini_serial2_fp8.yaml` |
 | **大模型 Pro 实时** | Pro (MoE) | **4** | FP8 | LightVAE | **471.3 / 475.4 ms** | +28.7 ms | 67.0 GiB | 29 层 MoE 主干 | `avatar_pro_serial4_fp8.yaml` |
 
 ---
@@ -306,6 +332,7 @@
 | YAML | `transformer.fp8_video` / `refiner.fp8_video` | `false` / `true` | 开启原生 E4M3 FP8 视频投影（含 Pro MoE） | C5 / C6 |
 | YAML | `video_vae.decoder` / `video_vae.optimization` | `light` 或 `wan22` / `compile_steady_temporal_channels_last` / `fastpath_eager` / `fastpath_graph` | 切换并加速原版 Wan2.2 解码器 | C7 / C10 |
 | YAML | `transformer.avatar_fast_kv` / `transformer.avatar_cuda_graph` | `false` / `true` | 开启 Mini Backbone 静态 KV 槽位与 3 步稳态 CUDA Graph | C9 |
+| YAML | `refiner.fp8_attention` | `false` / `true` | 仅对 Refiner 开启极简 per-head FP8 FA3 注意力（需 `fa3`） | C11 |
 
 ### 快速启动（推荐：4 卡 FP8 + 原版 Wan2.2 高清实时）
 

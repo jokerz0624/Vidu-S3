@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import math
+import os
 from pathlib import Path
 from typing import NamedTuple
 
@@ -51,6 +52,7 @@ class ViduS3DenseRefiner(nn.Module):
         cp_group: dist.ProcessGroup | None = None,
         bf16_mlps: bool = False,
         fp8_video: bool = False,
+        fp8_attention: bool = False,
         compile_model: bool = False,
         compile_mode: str = "max-autotune-no-cudagraphs",
     ) -> None:
@@ -92,6 +94,9 @@ class ViduS3DenseRefiner(nn.Module):
         self.rope_interpolate_factor = config["rope_interpolate_factor"] if avatar else 1.0
         if not math.isfinite(self.rope_interpolate_factor) or self.rope_interpolate_factor <= 0:
             raise ValueError("rope_interpolate_factor must be positive and finite")
+        self.fp8_attention = (
+            bool(fp8_attention) and os.environ.get("VIDU_ATTENTION_BACKEND", "sage") == "fa3"
+        )
         with torch.device("meta"):
             self.patch_embed = nn.Sequential(nn.Linear(channels, hidden, dtype=torch.bfloat16), RMSNorm(hidden))
             self.a_embed = nn.Sequential(nn.Linear(dac_channels, hidden, dtype=torch.bfloat16), RMSNorm(hidden)) if avatar else None
@@ -99,7 +104,7 @@ class ViduS3DenseRefiner(nn.Module):
             self.vidu_blocks = nn.ModuleList(
                 RefinerBlock(
                     hidden, heads, ffn, avatar=avatar, quantized=gemm_backend == "int8", cp_group=cp_group,
-                    quantized_cp_rank=quantized_cp_rank,
+                    quantized_cp_rank=quantized_cp_rank, fp8_attention=self.fp8_attention,
                 )
                 for _ in range(depth)
             )
@@ -124,6 +129,8 @@ class ViduS3DenseRefiner(nn.Module):
             from ..modules.inference_optimization import use_fp8_video_projections
 
             use_fp8_video_projections(self)
+        if self.fp8_attention:
+            print(f"{self.KIND}: enabled per-head FP8 FA3 attention", flush=True)
         self._compiled_forward = None
         if compile_model:
             self._compiled_forward = torch.compile(

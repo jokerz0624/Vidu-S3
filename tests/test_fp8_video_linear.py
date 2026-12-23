@@ -99,3 +99,42 @@ def test_pro_quantizes_video_experts_and_preserves_routing():
     assert experts.fp8_scale.shape == (2, 3)
     restored = experts.fp8_weight.float() * experts.fp8_scale[:, None, :]
     torch.testing.assert_close(restored, torch.full((2, 4, 3), 2.0))
+
+
+def test_refiner_fp8_attention_dispatch_and_meta_contract(monkeypatch):
+    from types import SimpleNamespace
+
+    from engine.transformer.modules import refiner as refiner_mod
+    from engine.transformer.modules.refiner import RefinerBlock
+    from engine.transformer.triton_ops.fa3_quantize import fa3_fp8_fast_nhd
+
+    default_block = RefinerBlock(64, 2, 128, avatar=False, quantized=False)
+    assert default_block.self_attention.fp8_attention is False
+
+    fp8_block = RefinerBlock(64, 2, 128, avatar=False, quantized=False, fp8_attention=True)
+    attn = fp8_block.self_attention
+    assert attn.fp8_attention is True
+
+    calls = []
+
+    def fake_fa3_fp8(q, k, v):
+        calls.append((q.shape, k.shape, v.shape))
+        return q.to(torch.bfloat16)
+
+    monkeypatch.setattr(refiner_mod, "fa3_fp8_fast_nhd", fake_fa3_fp8)
+    monkeypatch.setattr(refiner_mod, "apply_rotary", lambda x, rope, output_dtype=None: x.to(output_dtype or x.dtype))
+    monkeypatch.setattr(refiner_mod, "sage_attention", lambda *a, **kw: (_ for _ in ()).throw(AssertionError("unexpected sage_attention")))
+
+    video = torch.randn(1, 5, 64, dtype=torch.bfloat16)
+    rope = SimpleNamespace(cos=torch.zeros(5, 16))
+    out, audio_out = attn(video, None, rope, None)
+    assert audio_out is None
+    assert out.shape == (1, 5, 64)
+    # Transposed from HND [B=1, H=2, N=5, D=32] to NHD [B=1, N=5, H=2, D=32].
+    assert calls == [((1, 5, 2, 32), (1, 5, 2, 32), (1, 5, 2, 32))]
+
+    # Verify the custom_op fake kernel preserves shape and produces BF16 on meta tensors.
+    q_meta = torch.empty((1, 5, 2, 32), device="meta", dtype=torch.float16)
+    out_meta = fa3_fp8_fast_nhd(q_meta, q_meta, q_meta)
+    assert out_meta.shape == (1, 5, 2, 32)
+    assert out_meta.dtype == torch.bfloat16

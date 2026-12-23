@@ -274,6 +274,32 @@ Baseline measurements of the upstream **2+2 split on 4 × SM90**:
 
 ---
 
+## Commit 11: Minimal Refiner-Only Per-Head FP8 FlashAttention-3 — [2-GPU Realtime at 386.2 ms]
+
+> [!IMPORTANT]
+> **Milestone: 2-GPU `serial2` Realtime Drops to `386.17 ms` (`+113.8 ms` Headroom, `1.30×` Realtime)**  
+> Stacking minimal per-head FP8 FA3 on the 2-GPU Refiner on top of Commits 9–10 expands 2-GPU realtime headroom from `+32.2 ms` to **`+113.8 ms`** (mean `386.17 ms`, median `385.42 ms`, P90 `387.13 ms`), while keeping 4-GPU HD configs pure lossless and maintaining **39.35 dB PSNR / 0.9914 SSIM** on 12 s real-video evaluation.
+
+### Design & Rationale
+- **Refiner-only scoping**: Backbone sequences are short and see negligible speedup from FP8 attention, whereas Refiner (`16,539 tokens`) gains substantially on Hopper SM90.
+- **Minimal zero-graph-break integration (`engine/transformer/triton_ops/fa3_quantize.py`)**: Two-pass Triton `quantize_per_head` dynamically quantizes Q/K/V to E4M3 FP8 and invokes standard FA3 (`splits=1`, no Hadamard kernel or custom splits FA3 wheel needed) inside `@torch.library.custom_op("vidu::fa3_fp8_fast_nhd")` with `register_fake`, maintaining `graph_breaks={}` under `torch.compile(max-autotune-no-cudagraphs)` and native Refiner CUDA Graphs.
+- **Quality trade-off**: Across 12 s (289 frames / 24 closed-loop chunks) real-video evaluation against BF16 FA3, Hadamard rotation added only `+0.15 dB` over per-head FP8 (`39.50` vs `39.35 dB`), so the minimalist zero-dependency path was chosen.
+
+### Measured Results (2 × SM90, `serial2`, Mini FP8 + FA3 + LightVAE `fastpath_graph`)
+
+| Metric (Steady chunks 8..23) | Prior 2-GPU Baseline (C5) | **C9 + C10 + C11 (This Commit)** | Delta |
+| :--- | ---: | ---: | ---: |
+| **Backbone (3 steps, Opt 3b)** | 193.6 ms | **173.55 ms** (med 173.13) | **`-20.1 ms`** |
+| **Refiner (1 step, minimal FP8 FA3)** | 185.0 ms | **167.31 ms** (med 167.42) | **`-17.7 ms`** |
+| **LightVAE (`fastpath_graph`)** | 60.3 ms *(old baseline)* | **18.19 ms** (med 18.19) | **`-42.1 ms`** *(`-5.26 ms` vs B2 baseline)* |
+| **Other fixed pipeline overhead** | 28.9 ms | **27.11 ms** | — |
+| **Total Mean / Median / P90** | 467.8 / — / 472.7 ms | **386.17 / 385.42 / 387.13 ms** | **`-81.6 ms` (`+113.8 ms` headroom, `1.30×` realtime)** |
+| **Quality (12 s closed-loop vs BF16 FA3)** | Reference | **39.35 dB PSNR / 0.9914 SSIM** | Visually near-indistinguishable |
+
+- **Added switch**: YAML `refiner.fp8_attention` (default `false`, requires `VIDU_ATTENTION_BACKEND=fa3`); enabled only in `avatar_mini_serial2_fp8.yaml`, while 4-GPU configs remain `false` (lossless).
+
+---
+
 ## Realtime-Capable Deployment Matrix (H200 / SM90)
 
 | Recommended Use | Model | GPUs | Precision | Decoder | Total Mean / P90 | Headroom | Net VRAM/GPU | Quality Profile | Config |
@@ -283,7 +309,7 @@ Baseline measurements of the upstream **2+2 split on 4 × SM90**:
 | 4-GPU Pure BF16 HD | Mini | **4** | BF16 MLP | Full Wan2.2 (`halo=3`) | **487.8 / 493.5 ms** | +12.2 ms | 59.9 GiB | No FP8 + Full VAE *(CPU text)* | Disable `fp8_video` |
 | Lowest Latency | Mini | **4** | FP8 | LightVAE | **292.1 / 296.1 ms** | **+207.9 ms** | 61.6 GiB | 1.71× realtime, softer fine detail | `avatar_mini_serial4_fp8.yaml` |
 | 4-GPU BF16 Safe Margin | Mini | **4** | BF16 MLP | LightVAE | **403.1 / 415.0 ms** | +96.9 ms | 61.3 GiB | No FP8 loss | `avatar_mini_serial4.yaml` *(C2–C4 on)* |
-| **Minimum GPUs (2-GPU)** | Mini | **2** | FP8 | LightVAE | **467.8 / 472.7 ms** | +32.2 ms | 62.6 GiB | Only 2 × H200 required | `avatar_mini_serial2_fp8.yaml` |
+| **Minimum GPUs (2-GPU)** | Mini | **2** | FP8 + Refiner FP8 Attn | LightVAE (`fastpath_graph`) | **386.2 / 387.1 ms** | **+113.8 ms** | 62.6 GiB | 2-GPU `1.30×` realtime (39.35 dB PSNR) | `avatar_mini_serial2_fp8.yaml` |
 | **Flagship Pro Model** | Pro (MoE) | **4** | FP8 | LightVAE | **471.3 / 475.4 ms** | +28.7 ms | 67.0 GiB | 29-layer MoE backbone | `avatar_pro_serial4_fp8.yaml` |
 
 ---
@@ -305,6 +331,7 @@ Baseline measurements of the upstream **2+2 split on 4 × SM90**:
 | YAML | `transformer.fp8_video` / `refiner.fp8_video` | `false` / `true` | Enable native E4M3 FP8 video projections (incl. Pro MoE) | C5 / C6 |
 | YAML | `video_vae.decoder` / `video_vae.optimization` | `light` or `wan22` / `compile_steady_temporal_channels_last` / `fastpath_eager` / `fastpath_graph` | Select and accelerate full Wan2.2 decoder | C7 / C10 |
 | YAML | `transformer.avatar_fast_kv` / `transformer.avatar_cuda_graph` | `false` / `true` | Enable static Avatar KV slots and 3-step steady CUDA Graph on Mini backbone | C9 |
+| YAML | `refiner.fp8_attention` | `false` / `true` | Enable minimal Refiner-only per-head FP8 FA3 attention (requires `fa3`) | C11 |
 
 ### Quick Launch (Recommended: 4-GPU FP8 + Full Wan2.2 HD Realtime)
 

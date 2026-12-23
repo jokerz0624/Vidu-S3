@@ -8,6 +8,7 @@ from torch import Tensor, nn
 from torch.nn import functional as F
 
 from ..parallel import gather_sequence, heads_to_sequence, sequence_counts, sequence_to_heads
+from ..triton_ops.fa3_quantize import fa3_fp8_fast_nhd
 from ..triton_ops.refiner_affine import refiner_affine
 from ..triton_ops.refiner_swiglu import refiner_swiglu
 from ..triton_ops.rope import apply_rotary
@@ -31,11 +32,12 @@ class RMSNorm(nn.Module):
 
 class RefinerAttention(nn.Module):
     def __init__(self, hidden: int, heads: int, *, avatar: bool, quantized: bool, cp_group=None,
-                 quantized_cp_rank: int | None = None):
+                 quantized_cp_rank: int | None = None, fp8_attention: bool = False):
         super().__init__()
         self.cp_group = cp_group
         self.heads, self.head_dim = heads, hidden // heads
         self.quantized_cp_rank = quantized_cp_rank
+        self.fp8_attention = bool(fp8_attention)
         linear = Int8Linear if quantized else nn.Linear
         self.x_qkv = linear(hidden, 3 * hidden, bias=False, dtype=torch.bfloat16)
         self.x_proj = linear(hidden, hidden, bias=False, dtype=torch.bfloat16)
@@ -114,7 +116,10 @@ class RefinerAttention(nn.Module):
             aq = apply_rotary(self.a_q_layernorm(aq.float()), audio_rope, output_dtype=aq.dtype)
             ak = apply_rotary(self.a_k_layernorm(ak.float()), audio_rope, output_dtype=ak.dtype)
             q, k, v = torch.cat((q, aq), dim=2), torch.cat((k, ak), dim=2), torch.cat((v, av), dim=2)
-        out = sage_attention(q, k, v, tensor_layout="HND").permute(2, 1, 0, 3)
+        if self.fp8_attention:
+            out = fa3_fp8_fast_nhd(q.transpose(1, 2), k.transpose(1, 2), v.transpose(1, 2)).permute(1, 2, 0, 3)
+        else:
+            out = sage_attention(q, k, v, tensor_layout="HND").permute(2, 1, 0, 3)
         if audio is None:
             return self.project_output(out, self.x_proj, video_counts), None
         x_out, a_out = out.split((sum(video_counts), sum(audio_counts)))
@@ -133,11 +138,11 @@ class AdaLN(nn.Module):
 
 class RefinerBlock(nn.Module):
     def __init__(self, hidden: int, heads: int, ffn: int, *, avatar: bool, quantized: bool, cp_group=None,
-                 quantized_cp_rank: int | None = None):
+                 quantized_cp_rank: int | None = None, fp8_attention: bool = False):
         super().__init__()
         self.self_attention = RefinerAttention(
             hidden, heads, avatar=avatar, quantized=quantized, cp_group=cp_group,
-            quantized_cp_rank=quantized_cp_rank,
+            quantized_cp_rank=quantized_cp_rank, fp8_attention=fp8_attention,
         )
         self.x_mlp = GatedMLP(hidden, ffn, quantized=quantized, dtype=torch.bfloat16)
         self.x_adamod = AdaLN(hidden)
