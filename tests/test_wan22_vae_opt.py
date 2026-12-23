@@ -262,3 +262,93 @@ def test_compiled_cache_tail_releases_full_chunk(layout, monkeypatch):
     torch.testing.assert_close(tail, x.relu()[:, :, -2:])
     assert tail.is_contiguous(memory_format=layout)
     assert tail.untyped_storage().nbytes() == tail.numel() * tail.element_size()
+
+
+@pytest.mark.parametrize("light", [False, True])
+@pytest.mark.parametrize("optimization", ["fastpath_eager", "fastpath_graph"])
+def test_processor_wires_wan_fastpath_and_lifecycle_hooks(light, optimization):
+    inner = SimpleNamespace(decoder=nn.Sequential(), encoder=nn.Sequential(), stream_temporal_batch=False)
+    wrapper = SimpleNamespace(model=inner, decode_halo=3, to=lambda device: wrapper)
+    processor = WVAEProcessor(
+        "wan.pth",
+        use_light_decoder=light,
+        studentPath="light.safetensors",
+        pruning_rate=0.75,
+        optimization=optimization,
+    )
+    with (
+        patch("torch.distributed.is_initialized", return_value=True),
+        patch("torch.distributed.get_rank", return_value=0),
+        patch.object(processor, "_build_model", return_value=wrapper),
+        patch("engine.video_vae.wvae.wan_fastpath.apply_wan_fastpath") as apply_fp,
+        patch("engine.video_vae.wvae.wan_fastpath.reset_wan_fastpath_graph") as reset_fp,
+        patch("engine.video_vae.wvae.wan_fastpath.ensure_wan_fastpath_layouts") as ensure_fp,
+        patch("torch.cuda.empty_cache"),
+        patch("torch.cuda.synchronize"),
+    ):
+        processor.initialize()
+        apply_fp.assert_called_once_with(inner, use_cuda_graph=(optimization == "fastpath_graph"))
+
+        processor.sleep()
+        reset_fp.assert_called_once_with(inner)
+
+        processor.resume()
+        ensure_fp.assert_called_once_with(inner)
+
+        processor.release()
+        assert reset_fp.call_count == 2
+
+
+def test_wan22_encoder_only_rejects_fastpath():
+    for opt in ("fastpath_eager", "fastpath_graph"):
+        with pytest.raises(ValueError, match="encoder_only=False"):
+            WVAEProcessor("wan.pth", encoder_only=True, optimization=opt)
+
+
+def test_fastpath_active_slots_ignores_shortcut_convs_for_cuda_graph():
+    from contextlib import nullcontext
+
+    from engine.video_vae.wvae.wan2_2 import Decoder3d, count_conv3d
+    from engine.video_vae.wvae.wan_fastpath import apply_wan_fastpath, reset_wan_fastpath_graph
+
+    decoder = Decoder3d(dim=8, z_dim=4, dim_mult=[1, 2, 4, 4], num_res_blocks=1, temperal_upsample=[False, True, True])
+    total = count_conv3d(decoder)
+    assert total > 0
+
+    wan_model = SimpleNamespace(decoder=decoder, stream_temporal_batch=False)
+    with patch.object(torch.backends, "cudnn", SimpleNamespace(benchmark=False, benchmark_limit=0)):
+        apply_wan_fastpath(wan_model, use_cuda_graph=True)
+
+    active = wan_model._fastpath_graph_state["active_slots"]
+    # Decoder3d has two 1x1x1 ResidualBlock.shortcut CausalConv3d modules that never write feat_cache.
+    assert active == total - 2
+    assert callable(wan_model._stream_steady_decoder)
+
+    # Simulate steady T=3 call where slots 0..active-1 hold T=2 caches and trailing shortcut slots stay None.
+    replays = []
+
+    class FakeGraph:
+        def replay(self):
+            replays.append(1)
+
+    def fake_decoder_forward(x, feat_cache=None, feat_idx=[0], first_chunk=False):
+        feat_idx[0] = active
+        return x
+
+    decoder.forward = fake_decoder_forward
+    feat_cache = [torch.zeros((1, 4, 2, 2, 2)) for _ in range(active)] + [None, None]
+    feat_idx = [0]
+    x = torch.zeros((1, 4, 3, 2, 2))
+    with (
+        patch("torch.cuda.synchronize"),
+        patch("torch.cuda.CUDAGraph", FakeGraph),
+        patch("torch.cuda.graph", return_value=nullcontext()),
+        patch("torch.cuda.is_available", return_value=False),
+    ):
+        wan_model._stream_steady_decoder(x, feat_cache=feat_cache, feat_idx=feat_idx, first_chunk=False)
+        assert wan_model._fastpath_graph_state["graph"] is not None
+        assert len(replays) == 1
+        assert feat_idx == [active]
+        reset_wan_fastpath_graph(wan_model)
+        assert wan_model._fastpath_graph_state["graph"] is None
+        assert wan_model._fastpath_graph_state["active_slots"] == active

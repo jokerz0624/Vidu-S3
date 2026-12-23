@@ -25,7 +25,7 @@ text_encoder:
 
 video_vae:
   decoder: wan22
-  optimization: compile_steady_temporal_channels_last
+  optimization: fastpath_graph
   path: Wan-AI/Wan2.2-TI2V-5B
   filename: Wan2.2_VAE.pth
   dtype: bf16

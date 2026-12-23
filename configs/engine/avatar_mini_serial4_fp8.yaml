@@ -34,7 +34,7 @@ lightvae:
   filename: decoder.safetensors
   pruning_rate: 0.75
   use_ema: true
-  optimization: compile_temporal_channels_last
+  optimization: fastpath_graph
   dtype: bf16
 
 wav2vec:

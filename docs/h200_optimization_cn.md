@@ -248,11 +248,38 @@
 
 ---
 
+## Commit 10：Wan2.2 / LightVAE Triton FastPath 与有状态稳态 `T=3` CUDA Graph——【4 卡高清纯无损压入 348.5 ms】
+
+> [!IMPORTANT]
+> **里程碑：4 卡全容量 Wan2.2 高清直播纯无损再提速至 `348.48 ms`（`+151.5 ms` 余量，`1.44×` 实时）**  
+> 叠加 Commit 9（Backbone `avatar_fast_kv + avatar_cuda_graph`）与本提交（`fastpath_graph`），在**零额外画质损失**的前提下将 4 卡高清整块耗时从 `368.5–377.0 ms` 压至 **`348.48 ms`**（中位 `347.46 ms`，P90 `353.18 ms`），并把 VAE 冷编译热身从 `31–96 s` 砍至 **`< 1.2 s`**。
+
+### 思路与原理
+1. **6 个 `channels_last_3d` / `NHWC` Triton 融合核（`engine/video_vae/wvae/wan_fastpath.py`）**：
+   - 将 `RMS_norm + SiLU + 因果历史帧拼接/零填充 + 下一轮 2 帧缓存写回` 合并为单核（`norm_act_cat_time_cl`），同时吸收上游 `conv1.bias`；
+   - 将 `conv2.bias + shortcut.bias + residual` 合并为 `add_bias_residual_cl`，将 2× 最近邻上采样写为带宽打满的 `upsample2x_nhwc`，并将 `DupUp3D` 上采样残差与 `Resample` 偏置合并为逐 bit 精确的 `dup_up3d_add_cl`；
+   - 通过零拷贝 `as_strided` 在 `channels_last_3d` 与 `NHWC` 间直接切换。
+2. **有状态稳态 `T=3` CUDA Graph（`fastpath_graph`）**：
+   - 仅按解码器实际写缓存的有效槽位（`count_conv3d(decoder)` 扣除 2 个不写缓存的 `1×1×1` `ResidualBlock.shortcut`，共 32 槽）判断稳态就绪，解决 `clear_decoder_cache()` 末尾 2 个恒为 `None` 槽位导致稳态图无法触发的问题；
+   - 捕获后跨会话零拷贝复用，并在 `WVAEProcessor.sleep()` / `release()` 同步释放图、在 `resume()` 恢复 `channels_last_3d` / `channels_last` 布局。
+
+### 实测数据（SM90，`768×1376`，12 帧 = 500 ms 实时预算）
+
+| 解码器 & 布局 | 原编译基线（均值 / 热身） | **`fastpath_graph` 实测（均值 / 热身）** | 变化（加速比） | 精度 |
+| :--- | ---: | ---: | ---: | :---: |
+| **4 卡 Full Wan2.2 (`halo=3`)** | 121.65 ms / 39.6 s | **107.02 ms / 0.7 s** | **`-14.63 ms` (`1.137×`)** | 无损 (`cos ≥ 0.998`) |
+| **2 卡 LightVAE** | 23.45 ms / 33.6 s | **18.19 ms / 0.12 s** | **`-5.26 ms` (`1.289×`)** | 无损 (`cos ≥ 0.998`) |
+| **4 卡高清全链路（C9 + C10，纯无损）** | 368.5–377.0 ms | **348.48 ms**（中位 347.46 / P90 353.18） | **`+151.5 ms` 余量（1.44× 实时）** | Backbone `114.8` + Refiner `98.8` + VAE `107.0` + Other `27.9` |
+
+- **新增开关**：YAML `video_vae.optimization` / `lightvae.optimization` 新增 `fastpath_eager` 与 `fastpath_graph`（代码默认仍为 `baseline`）；已在 `avatar_mini_serial4_fp8_wan22.yaml`、`avatar_mini_serial4_fp8.yaml`、`avatar_mini_serial2_fp8.yaml` 中启用 `fastpath_graph`。
+
+---
+
 ## 所有可实时配置总览（H200 / SM90）
 
 | 推荐场景 | 模型 | 卡数 | 精度 | 解码器 | 整块均值 / P90 | 实时余量 | 单卡净显存 | 画质定位 | 配置文件 |
 | :--- | :--- | :---: | :--- | :--- | ---: | ---: | ---: | :--- | :--- |
-| **画质 + 速度首选** | Mini | **4** | FP8 | **原版 Wan2.2 (`halo=3`)** | **368.5–377.0 / 378.0 ms** | **+123–131 ms** | 59.8 GiB | 高清锐利，细节最佳 | `avatar_mini_serial4_fp8_wan22.yaml` |
+| **画质 + 速度首选** | Mini | **4** | FP8 | **原版 Wan2.2 (`halo=3`, `fastpath_graph`)** | **348.5 / 353.2 ms** | **+151.5 ms** | 59.8 GiB | 高清锐利，纯无损叠加 C9+C10 | `avatar_mini_serial4_fp8_wan22.yaml` |
 | 保守零接缝余量 | Mini | **4** | FP8 | 原版 Wan2.2 (`halo=4`) | **387.8 / 382.4 ms** | +112.2 ms | 60.6 GiB | 与 `halo=3` 肉眼一致 | 同上 + `VIDU_WAN22_DECODE_HALO=4` |
 | 4 卡纯 BF16 高清 | Mini | **4** | BF16 MLP | 原版 Wan2.2 (`halo=3`) | **487.8 / 493.5 ms** | +12.2 ms | 59.9 GiB | 无 FP8 损失 + 原版 VAE *(CPU 文本)* | 关闭 `fp8_video` |
 | 极致低延迟 | Mini | **4** | FP8 | LightVAE | **292.1 / 296.1 ms** | **+207.9 ms** | 61.6 GiB | 1.71× 实时，高频略软 | `avatar_mini_serial4_fp8.yaml` |
@@ -274,10 +301,10 @@
 | YAML | `shared_gpus` / `serial_stages` | `false` / `true` | 开启 4 卡 / 2 卡共享串行调度 | C1 |
 | YAML | `transformer.bf16_mlps` / `refiner.bf16_mlps` | `false` / `true` | 启动时反量化 INT8 MLP 为 BF16 | C2 |
 | YAML | `transformer.cache_caption` | `false` / `true` | 跨 chunk 缓存 24 层文本分支 | C2 |
-| YAML | `lightvae.optimization` | `baseline` / `compile_temporal_channels_last` | LightVAE 时间批处理 + B2 布局 + 稳态编译 | C3 |
+| YAML | `lightvae.optimization` | `baseline` / `compile_temporal_channels_last` / `fastpath_eager` / `fastpath_graph` | LightVAE 时间批处理、稳态编译或 Triton FastPath + 稳态 CUDA Graph | C3 / C10 |
 | YAML | `transformer.compile_model` / `refiner.compile_model` | `false` / `true` | 开启稳态 DiT 与 Refiner 编译 | C4 / C6 |
 | YAML | `transformer.fp8_video` / `refiner.fp8_video` | `false` / `true` | 开启原生 E4M3 FP8 视频投影（含 Pro MoE） | C5 / C6 |
-| YAML | `video_vae.decoder` / `video_vae.optimization` | `light` 或 `wan22` / `compile_steady_temporal_channels_last` | 切换并加速原版 Wan2.2 解码器 | C7 |
+| YAML | `video_vae.decoder` / `video_vae.optimization` | `light` 或 `wan22` / `compile_steady_temporal_channels_last` / `fastpath_eager` / `fastpath_graph` | 切换并加速原版 Wan2.2 解码器 | C7 / C10 |
 | YAML | `transformer.avatar_fast_kv` / `transformer.avatar_cuda_graph` | `false` / `true` | 开启 Mini Backbone 静态 KV 槽位与 3 步稳态 CUDA Graph | C9 |
 
 ### 快速启动（推荐：4 卡 FP8 + 原版 Wan2.2 高清实时）

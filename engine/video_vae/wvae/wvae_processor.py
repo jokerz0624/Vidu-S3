@@ -18,10 +18,19 @@ _LIGHT_VAE_OPTIMIZATIONS = (
     "baseline",
     "temporal_channels_last",
     "compile_temporal_channels_last",
+    "fastpath_eager",
+    "fastpath_graph",
 )
 
 
 _WAN22_STEADY_OPTIMIZATION = "compile_steady_temporal_channels_last"
+_WAN22_OPTIMIZATIONS = (
+    "baseline",
+    _WAN22_STEADY_OPTIMIZATION,
+    "fastpath_eager",
+    "fastpath_graph",
+)
+_FASTPATH_OPTIMIZATIONS = ("fastpath_eager", "fastpath_graph")
 
 
 def resolve_wvae_torch_dtype(dtype) -> torch.dtype:
@@ -73,9 +82,9 @@ class WVAEProcessor:
         if use_light_decoder:
             if optimization not in _LIGHT_VAE_OPTIMIZATIONS:
                 raise ValueError(f"Unsupported LightVAE optimization: {optimization!r}")
-        elif optimization not in ("baseline", _WAN22_STEADY_OPTIMIZATION):
+        elif optimization not in _WAN22_OPTIMIZATIONS:
             raise ValueError(f"Unsupported Wan2.2 VAE optimization: {optimization!r}")
-        elif encoder_only and optimization == _WAN22_STEADY_OPTIMIZATION:
+        elif encoder_only and optimization != "baseline":
             raise ValueError("Wan2.2 VAE decoder optimization requires encoder_only=False")
         self.optimization = optimization
         if self.use_light_decoder:
@@ -127,7 +136,11 @@ class WVAEProcessor:
         self.model = self._build_model(self.dtype, torch.device(self.device), self.parallel)
         if not self.use_light_decoder and not self.encoder_only and dist.get_rank() == 0:
             print(f"Wan2.2 VAE decode_halo={self.model.decode_halo}", flush=True)
-        if self.optimization != "baseline":
+        if self.optimization in _FASTPATH_OPTIMIZATIONS:
+            from .wan_fastpath import apply_wan_fastpath
+
+            apply_wan_fastpath(self.model.model, use_cuda_graph=self.optimization == "fastpath_graph")
+        elif self.optimization != "baseline":
             model = self.model.model
             decoder = model.decoder
             torch.backends.cudnn.benchmark = True
@@ -150,6 +163,10 @@ class WVAEProcessor:
 
     def sleep(self) -> None:
         start = time.time()
+        if self.model is not None and self.optimization in _FASTPATH_OPTIMIZATIONS:
+            from .wan_fastpath import reset_wan_fastpath_graph
+
+            reset_wan_fastpath_graph(self.model.model)
         self.model.to(torch.device("cpu"))
         torch.cuda.empty_cache()
         torch.cuda.synchronize()
@@ -159,6 +176,10 @@ class WVAEProcessor:
         start = time.time()
         torch.cuda.empty_cache()
         self.model.to(self.device)
+        if self.model is not None and self.optimization in _FASTPATH_OPTIMIZATIONS:
+            from .wan_fastpath import ensure_wan_fastpath_layouts
+
+            ensure_wan_fastpath_layouts(self.model.model)
         torch.cuda.empty_cache()
         torch.cuda.synchronize()
         print(f"WVAE resume: {time.time() - start:.2f}s")
@@ -224,6 +245,10 @@ class WVAEProcessor:
             self._host_px = None
 
     def release(self) -> None:
+        if self.model is not None and self.optimization in _FASTPATH_OPTIMIZATIONS:
+            from .wan_fastpath import reset_wan_fastpath_graph
+
+            reset_wan_fastpath_graph(self.model.model)
         torch.cuda.synchronize()
         del self.model
         self.model = None

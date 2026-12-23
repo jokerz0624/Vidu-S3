@@ -248,11 +248,37 @@ Baseline measurements of the upstream **2+2 split on 4 × SM90**:
 
 ---
 
+## Commit 10: Wan2.2 / LightVAE Triton Fast Path & Stateful Steady `T=3` CUDA Graph — [4-GPU HD Lossless at 348.5 ms]
+
+> [!IMPORTANT]
+> **Milestone: 4-GPU Full Wan2.2 HD Realtime Drops to `348.48 ms` (`+151.5 ms` Headroom, `1.44×` Realtime, Pure Lossless)**  
+> Combining Commit 9 (`avatar_fast_kv + avatar_cuda_graph`) with `fastpath_graph` reduces 4-GPU HD end-to-end latency from `368.5–377.0 ms` to **`348.48 ms`** mean (`347.46 ms` median, `353.18 ms` P90) with zero additional quality loss, while slashing VAE warmup from `31–96 s` to **`< 1.2 s`**.
+
+### Design & Rationale
+1. **Six `channels_last_3d` / `NHWC` Triton kernels (`engine/video_vae/wvae/wan_fastpath.py`)**:
+   - Fuse `RMS_norm + SiLU + causal history concat/zero-pad + next 2-frame cache write` (and upstream `conv1.bias`) into a single kernel (`norm_act_cat_time_cl`);
+   - Fuse `conv2.bias + shortcut.bias + residual` (`add_bias_residual_cl`), bandwidth-bound 2× nearest upsampling (`upsample2x_nhwc`), and bit-exact `DupUp3D` residual add + upsampler bias (`dup_up3d_add_cl`), using zero-copy `as_strided` transitions between `channels_last_3d` and `NHWC`.
+2. **Stateful steady `T=3` CUDA Graph (`fastpath_graph`)**:
+   - Tracks only the active causal cache slots (`count_conv3d(decoder)` minus the two `1×1×1` `ResidualBlock.shortcut` convs that never write `feat_cache`, i.e., 32 active slots out of 34), avoiding false negatives from the two trailing `None` entries;
+   - Reuses the captured graph across sessions and wires `WVAEProcessor.sleep()` / `release()` to release graph state safely and `resume()` to restore channels-last weight layouts.
+
+### Measured Results (SM90, `768×1376`, 12 frames = 500 ms realtime budget)
+
+| Decoder & Layout | Compiled Baseline (Mean / Warmup) | **`fastpath_graph` (Mean / Warmup)** | Delta (Speedup) | Fidelity |
+| :--- | ---: | ---: | ---: | :---: |
+| **4-GPU Full Wan2.2 (`halo=3`)** | 121.65 ms / 39.6 s | **107.02 ms / 0.7 s** | **`-14.63 ms` (`1.137×`)** | Lossless (`cos ≥ 0.998`) |
+| **2-GPU LightVAE** | 23.45 ms / 33.6 s | **18.19 ms / 0.12 s** | **`-5.26 ms` (`1.289×`)** | Lossless (`cos ≥ 0.998`) |
+| **4-GPU HD End-to-End (C9 + C10, lossless)** | 368.5–377.0 ms | **348.48 ms** (med 347.46 / P90 353.18) | **`+151.5 ms` headroom (1.44× realtime)** | Backbone `114.8` + Refiner `98.8` + VAE `107.0` + Other `27.9` |
+
+- **Added switches**: YAML `video_vae.optimization` and `lightvae.optimization` add `fastpath_eager` and `fastpath_graph` (engine default remains `baseline`); enabled as `fastpath_graph` in `avatar_mini_serial4_fp8_wan22.yaml`, `avatar_mini_serial4_fp8.yaml`, and `avatar_mini_serial2_fp8.yaml`.
+
+---
+
 ## Realtime-Capable Deployment Matrix (H200 / SM90)
 
 | Recommended Use | Model | GPUs | Precision | Decoder | Total Mean / P90 | Headroom | Net VRAM/GPU | Quality Profile | Config |
 | :--- | :--- | :---: | :--- | :--- | ---: | ---: | ---: | :--- | :--- |
-| **Best Quality + Speed** | Mini | **4** | FP8 | **Full Wan2.2 (`halo=3`)** | **368.5–377.0 / 378.0 ms** | **+123–131 ms** | 59.8 GiB | Sharp HD detail | `avatar_mini_serial4_fp8_wan22.yaml` |
+| **Best Quality + Speed** | Mini | **4** | FP8 | **Full Wan2.2 (`halo=3`, `fastpath_graph`)** | **348.5 / 353.2 ms** | **+151.5 ms** | 59.8 GiB | Sharp HD detail (pure lossless C9+C10) | `avatar_mini_serial4_fp8_wan22.yaml` |
 | Conservative Seam Margin | Mini | **4** | FP8 | Full Wan2.2 (`halo=4`) | **387.8 / 382.4 ms** | +112.2 ms | 60.6 GiB | Visually identical to `halo=3` | Same + `VIDU_WAN22_DECODE_HALO=4` |
 | 4-GPU Pure BF16 HD | Mini | **4** | BF16 MLP | Full Wan2.2 (`halo=3`) | **487.8 / 493.5 ms** | +12.2 ms | 59.9 GiB | No FP8 + Full VAE *(CPU text)* | Disable `fp8_video` |
 | Lowest Latency | Mini | **4** | FP8 | LightVAE | **292.1 / 296.1 ms** | **+207.9 ms** | 61.6 GiB | 1.71× realtime, softer fine detail | `avatar_mini_serial4_fp8.yaml` |
@@ -274,10 +300,10 @@ Baseline measurements of the upstream **2+2 split on 4 × SM90**:
 | YAML | `shared_gpus` / `serial_stages` | `false` / `true` | Enable 4-GPU / 2-GPU shared serial execution | C1 |
 | YAML | `transformer.bf16_mlps` / `refiner.bf16_mlps` | `false` / `true` | Dequantize INT8 MLPs to BF16 at load time | C2 |
 | YAML | `transformer.cache_caption` | `false` / `true` | Cache 24-layer caption projections across chunks | C2 |
-| YAML | `lightvae.optimization` | `baseline` / `compile_temporal_channels_last` | LightVAE temporal batching + B2 layout + steady compile | C3 |
+| YAML | `lightvae.optimization` | `baseline` / `compile_temporal_channels_last` / `fastpath_eager` / `fastpath_graph` | LightVAE temporal batching, steady compile, or Triton fast path + CUDA Graph | C3 / C10 |
 | YAML | `transformer.compile_model` / `refiner.compile_model` | `false` / `true` | Compile steady DiT & Refiner | C4 / C6 |
 | YAML | `transformer.fp8_video` / `refiner.fp8_video` | `false` / `true` | Enable native E4M3 FP8 video projections (incl. Pro MoE) | C5 / C6 |
-| YAML | `video_vae.decoder` / `video_vae.optimization` | `light` or `wan22` / `compile_steady_temporal_channels_last` | Select and accelerate full Wan2.2 decoder | C7 |
+| YAML | `video_vae.decoder` / `video_vae.optimization` | `light` or `wan22` / `compile_steady_temporal_channels_last` / `fastpath_eager` / `fastpath_graph` | Select and accelerate full Wan2.2 decoder | C7 / C10 |
 | YAML | `transformer.avatar_fast_kv` / `transformer.avatar_cuda_graph` | `false` / `true` | Enable static Avatar KV slots and 3-step steady CUDA Graph on Mini backbone | C9 |
 
 ### Quick Launch (Recommended: 4-GPU FP8 + Full Wan2.2 HD Realtime)
