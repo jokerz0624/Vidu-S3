@@ -229,6 +229,25 @@ Baseline measurements of the upstream **2+2 split on 4 × SM90**:
 
 ---
 
+## Commit 9: Static Avatar KV Slots (`avatar_fast_kv`) & Steady 3-Step CUDA Graph (`avatar_cuda_graph`) for Mini Backbone
+
+### Design & Rationale
+1. **Static contiguous KV slots (`transformer.avatar_fast_kv: true`)**: Before the 3-step denoising loop, assemble reference, rolling video history (rotated in place with `r_embed` bias via `apply_rotary(..., add_bias=, out=)`), audio, and caption K/V into per-layer reusable buffers `_avatar_static_kv_bufs`. Inside each denoising step, a zero-graph-break custom op `vidu::avatar_slot_attention` overwrites only the current-chunk slice, eliminating 72 per-chunk history `torch.cat` calls and 48 redundant history RoPE recomputations for both BF16 and FP8 Mini backbones.
+2. **Dynamic prompts & single-entry 3-step CUDA Graph (`transformer.avatar_cuda_graph: true`)**: Marks dim 0 of prepared K/V buffers dynamic (`prefix_len + 1 .. prefix_len + max_caption`) for zero-recompile live prompt switching, and captures the full 3-step denoising loop into one CUDA Graph once the rolling window is full. Keeps only one active graph entry, synchronizing and releasing the previous graph cleanly on prompt-length reallocation, `reset()`, or `release()`.
+
+### Measured Results (SM90, Avatar Mini FP8 + FA3 + `torch.compile(max-autotune-no-cudagraphs)`)
+
+| Backbone Mode | 4-GPU Mean / P90 (ms) | 4-GPU Delta (Speedup) | 2-GPU Mean / P90 (ms) | 2-GPU Delta (Speedup) | Fidelity (`cos_sim`) |
+| :--- | ---: | ---: | ---: | ---: | :---: |
+| **Baseline (no `avatar_fast_kv`)** | 122.41 / 123.33 | Baseline | 189.88 / 196.20 | Baseline | Reference |
+| `avatar_fast_kv: true` (no graph) | 115.21 / 116.99 | `-7.20 ms` (`1.062×`) | 174.33 / 174.69 | `-15.55 ms` (`1.089×`) | `0.9994` |
+| **`avatar_fast_kv + avatar_cuda_graph`** | **112.22 / 112.73** | **`-10.19 ms` (`-8.3%` / `1.091×`)** | **172.74 / 173.39** | **`-17.14 ms` (`-9.0%` / `1.099×`)** | **`0.9994` (lossless)** |
+
+- **Quality**: Algorithmically lossless (`cos ≥ 0.9994` across steady chunks, live prompt switches, and session resets).
+- **Added switches**: YAML `transformer.avatar_fast_kv` (default `false`) and `transformer.avatar_cuda_graph` (default `false`, requires `avatar_fast_kv`); enabled in `avatar_mini_serial4_fp8_wan22.yaml`, `avatar_mini_serial4_fp8.yaml`, and `avatar_mini_serial2_fp8.yaml`.
+
+---
+
 ## Realtime-Capable Deployment Matrix (H200 / SM90)
 
 | Recommended Use | Model | GPUs | Precision | Decoder | Total Mean / P90 | Headroom | Net VRAM/GPU | Quality Profile | Config |
@@ -259,6 +278,7 @@ Baseline measurements of the upstream **2+2 split on 4 × SM90**:
 | YAML | `transformer.compile_model` / `refiner.compile_model` | `false` / `true` | Compile steady DiT & Refiner | C4 / C6 |
 | YAML | `transformer.fp8_video` / `refiner.fp8_video` | `false` / `true` | Enable native E4M3 FP8 video projections (incl. Pro MoE) | C5 / C6 |
 | YAML | `video_vae.decoder` / `video_vae.optimization` | `light` or `wan22` / `compile_steady_temporal_channels_last` | Select and accelerate full Wan2.2 decoder | C7 |
+| YAML | `transformer.avatar_fast_kv` / `transformer.avatar_cuda_graph` | `false` / `true` | Enable static Avatar KV slots and 3-step steady CUDA Graph on Mini backbone | C9 |
 
 ### Quick Launch (Recommended: 4-GPU FP8 + Full Wan2.2 HD Realtime)
 

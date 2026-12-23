@@ -69,9 +69,12 @@ class GatedMLP(nn.Module):
             self.linear_fc1 = nn.Linear(hidden_size, 2 * ffn_hidden_size, bias=False, dtype=dtype)
             self.linear_fc2 = nn.Linear(ffn_hidden_size, hidden_size, bias=False, dtype=dtype)
 
-    def forward(self, x: Tensor) -> Tensor:
+    def forward(self, x: Tensor, *, output_row_counts: tuple[int, ...] | None = None) -> Tensor:
         gate, up = self.linear_fc1(x).chunk(2, dim=-1)
-        return self.linear_fc2((F.silu(gate.float()) * up.float()).to(x.dtype))
+        activated = (F.silu(gate.float()) * up.float()).to(x.dtype)
+        if output_row_counts is None:
+            return self.linear_fc2(activated)
+        return torch.cat([self.linear_fc2(rows) for rows in activated.split(output_row_counts)])
 
 
 class CaptionEmbedding(nn.Module):

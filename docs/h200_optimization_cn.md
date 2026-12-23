@@ -229,6 +229,25 @@
 
 ---
 
+## Commit 9：Avatar Mini Backbone 静态 KV 槽位（`avatar_fast_kv`）与稳态 3 步 CUDA Graph（`avatar_cuda_graph`）
+
+### 思路与原理
+1. **静态连续 KV 槽位（`transformer.avatar_fast_kv: true`）**：在进入 3 步去噪循环前，将 reference、滚动历史视频 KV（原地叠加 RoPE + `r_embed` 偏置，由 `apply_rotary(..., add_bias=, out=)` 单核写入）、audio 与 caption KV 一次性装入每层预分配的连续缓冲区 `_avatar_static_kv_bufs`；去噪步内通过零断图自定义算子 `vidu::avatar_slot_attention` 直接覆写当前帧槽位，彻底省去每 chunk 72 次历史 KV `torch.cat` 与 48 次冗余历史 RoPE 重算，并同时支持 BF16 与 FP8 路径。
+2. **动态提示词与单活项 3 步 CUDA Graph（`transformer.avatar_cuda_graph: true`）**：继续沿用 dim-0 动态标记（`prefix_len + 1 .. prefix_len + max_caption`）保证切 prompt 零重编译；在满历史窗口稳态下将 3 步去噪循环整图捕获并回放。仅保留单一活跃图槽位，当提示词长度变更导致静态 KV 缓冲区重分配，或会话 `reset()` / `release()` 时，先同步再释放旧图，避免显存泄漏。
+
+### 实测数据（SM90，Avatar Mini FP8 + FA3 + `torch.compile(max-autotune-no-cudagraphs)`）
+
+| Backbone 配置 | 4 卡 Mean / P90 (ms) | 4 卡变化（加速比） | 2 卡 Mean / P90 (ms) | 2 卡变化（加速比） | 精度 (`cos_sim`) |
+| :--- | ---: | ---: | ---: | ---: | :---: |
+| **Baseline（无 `avatar_fast_kv`）** | 122.41 / 123.33 | 基准 | 189.88 / 196.20 | 基准 | 基准 |
+| `avatar_fast_kv: true`（无图） | 115.21 / 116.99 | `-7.20 ms` (`1.062×`) | 174.33 / 174.69 | `-15.55 ms` (`1.089×`) | `0.9994` |
+| **`avatar_fast_kv + avatar_cuda_graph`** | **112.22 / 112.73** | **`-10.19 ms` (`-8.3%` / `1.091×`)** | **172.74 / 173.39** | **`-17.14 ms` (`-9.0%` / `1.099×`)** | **`0.9994`（纯无损）** |
+
+- **画质损失**：算法无损（含动态切 prompt 与 `reset()` 复现均 `cos ≥ 0.9994`）。
+- **新增开关**：YAML `transformer.avatar_fast_kv`（默认 `false`）、`transformer.avatar_cuda_graph`（默认 `false`，依赖 `avatar_fast_kv`）；已在 `avatar_mini_serial4_fp8_wan22.yaml`、`avatar_mini_serial4_fp8.yaml`、`avatar_mini_serial2_fp8.yaml` 中默认开启。
+
+---
+
 ## 所有可实时配置总览（H200 / SM90）
 
 | 推荐场景 | 模型 | 卡数 | 精度 | 解码器 | 整块均值 / P90 | 实时余量 | 单卡净显存 | 画质定位 | 配置文件 |
@@ -259,6 +278,7 @@
 | YAML | `transformer.compile_model` / `refiner.compile_model` | `false` / `true` | 开启稳态 DiT 与 Refiner 编译 | C4 / C6 |
 | YAML | `transformer.fp8_video` / `refiner.fp8_video` | `false` / `true` | 开启原生 E4M3 FP8 视频投影（含 Pro MoE） | C5 / C6 |
 | YAML | `video_vae.decoder` / `video_vae.optimization` | `light` 或 `wan22` / `compile_steady_temporal_channels_last` | 切换并加速原版 Wan2.2 解码器 | C7 |
+| YAML | `transformer.avatar_fast_kv` / `transformer.avatar_cuda_graph` | `false` / `true` | 开启 Mini Backbone 静态 KV 槽位与 3 步稳态 CUDA Graph | C9 |
 
 ### 快速启动（推荐：4 卡 FP8 + 原版 Wan2.2 高清实时）
 

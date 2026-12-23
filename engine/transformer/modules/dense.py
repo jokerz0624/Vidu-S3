@@ -10,7 +10,7 @@ from flash_attn import flash_attn_func
 from torch import Tensor, nn
 from torch.nn import functional as F
 
-from ..parallel import heads_to_sequence, sequence_counts, sequence_to_heads
+from ..parallel import gather_heads, heads_to_sequence, sequence_counts, sequence_to_heads
 from ..triton_ops.rope import RotaryPhases, apply_rotary
 from .attention import sage_attention
 from .layers import AdaLN, GatedMLP
@@ -31,6 +31,22 @@ class Conditions(NamedTuple):
     reference: KV | None
     audio: KV
     caption: KV
+
+
+@torch.library.custom_op("vidu::avatar_slot_attention", mutates_args=("k_buf", "v_buf"), device_types="cuda")
+def avatar_slot_attention(
+    q_rot: Tensor, raw_k: Tensor, raw_v: Tensor, cos: Tensor, sin: Tensor,
+    widths: list[int], bias: Tensor | None, k_buf: Tensor, v_buf: Tensor, current_start: int,
+) -> Tensor:
+    end = current_start + len(raw_k)
+    apply_rotary(raw_k, RotaryPhases(cos, sin, tuple(widths)), add_bias=bias, out=k_buf[current_start:end])
+    v_buf[current_start:end].copy_(raw_v)
+    return sage_attention(q_rot[None], k_buf[None], v_buf[None])[0]
+
+
+@avatar_slot_attention.register_fake
+def _(q_rot, raw_k, raw_v, cos, sin, widths, bias, k_buf, v_buf, current_start):
+    return q_rot.new_empty(q_rot.shape)
 
 
 class EditingConditions(NamedTuple):
@@ -106,10 +122,15 @@ class DenseAttention(nn.Module):
         self.r_embed = nn.Embedding(reference_embeddings, self.head_dim, dtype=dtype) if reference_embeddings else None
 
     def prepare_conditions(self, caption, audio, reference, history, audio_rope, history_rope,
-                           ref_rope, reference_ids, caption_counts):
+                           ref_rope, reference_ids, caption_counts, *, avatar_fast_kv=False, cache_caption=False):
         shape = (self.heads, 3, self.head_dim)
-        cached = getattr(self, "_cached_caption", None) if getattr(self, "cache_caption", False) else None
-        if cached is None:
+        cached = None
+        if not avatar_fast_kv and getattr(self, "cache_caption", False):
+            cached = getattr(self, "_cached_caption", None)
+        if caption is None:
+            caption_out = None
+            ck, cv = self._cached_caption
+        elif cached is None:
             cqkv = sequence_to_heads(self.c_qkv(caption).unflatten(-1, shape), caption_counts, self.cp_group)
             cq, ck, cv = cqkv.unbind(-2)
             cq, ck, cv = self.c_q_layernorm(cq), self.c_k_layernorm(ck), cv.contiguous()
@@ -117,13 +138,20 @@ class DenseAttention(nn.Module):
             if self.c_proj is not None:
                 out = sage_attention(cq[None], ck[None], cv[None])[0]
                 caption_out = self.c_proj(heads_to_sequence(out, caption_counts, self.cp_group).flatten(1))
-            if getattr(self, "cache_caption", False):
+            if avatar_fast_kv:
+                if cache_caption:
+                    self._cached_caption = KV(ck, cv)
+            elif getattr(self, "cache_caption", False):
                 self._cached_caption = (caption_out, ck, cv)
         else:
             caption_out, ck, cv = cached
 
         audio_counts = sequence_counts(audio_rope.cos.shape[0], self.cp_group)
-        aqkv = sequence_to_heads(self.a_qkv(audio).unflatten(-1, shape), audio_counts, self.cp_group)
+        aqkv = self.a_qkv(audio).unflatten(-1, shape)
+        if avatar_fast_kv:
+            aqkv = aqkv[:, self.head_start:self.head_start + self.local_heads].contiguous()
+        else:
+            aqkv = sequence_to_heads(aqkv, audio_counts, self.cp_group)
         aq, ak, av = aqkv.unbind(-2)
         aq, ak, av = self.a_q_layernorm(aq), self.a_k_layernorm(ak), av.contiguous()
         raw_audio = KV(ak, av)
@@ -135,7 +163,9 @@ class DenseAttention(nn.Module):
             keys.insert(0, apply_rotary(hk, history_rope))
             values.insert(0, hv)
         out = sage_attention(aq[None], torch.cat(keys)[None], torch.cat(values)[None])[0]
-        audio_out = self.a_proj(heads_to_sequence(out, audio_counts, self.cp_group).flatten(1))
+        out = (gather_heads(out, self.cp_group) if avatar_fast_kv
+               else heads_to_sequence(out, audio_counts, self.cp_group))
+        audio_out = self.a_proj(out.flatten(1))
 
         reference_out, ref_kv = None, None
         if reference is not None:
@@ -152,14 +182,24 @@ class DenseAttention(nn.Module):
             reference_out = self.x_proj(heads_to_sequence(out, ref_counts, self.cp_group).flatten(1))
         return caption_out, audio_out, reference_out, Conditions(ref_kv, audio_kv, KV(ck, cv)), raw_audio
 
-    def forward(self, video, conditions: Conditions, history: list[KV], video_rope, history_rope):
+    def forward(self, video, conditions: Conditions | KV, history: list[KV], video_rope, history_rope,
+                *, current_start: int | None = None):
         counts = sequence_counts(video_rope.cos.shape[0], self.cp_group)
         qkv = self.x_qkv(video).unflatten(-1, (self.heads, 3, self.head_dim))
         q, k, v = sequence_to_heads(qkv, counts, self.cp_group).unbind(-2)
         q, k, v = self.q_layernorm(q), self.k_layernorm(k), v.contiguous()
         current = KV(k, v)
-        q, k = apply_rotary(q, video_rope), apply_rotary(k, video_rope)
+        q = apply_rotary(q, video_rope)
         identity = None if self.r_embed is None else self.r_embed.weight[0]
+        if current_start is not None:
+            if identity is not None:
+                q = q + identity
+            cos, sin, widths = video_rope
+            out = avatar_slot_attention(
+                q, k, v, cos, sin, list(widths), identity, conditions.key, conditions.value, current_start,
+            )
+            return self.x_proj(heads_to_sequence(out, counts, self.cp_group).flatten(1)), current
+        k = apply_rotary(k, video_rope)
         if identity is not None:
             q, k = q + identity, k + identity
         keys, values = [], []
@@ -273,37 +313,52 @@ class DenseBlock(nn.Module):
         self.x_adamod = self.c_adamod = None
 
     def prepare_conditions(self, caption, audio, reference, history, audio_rope, history_rope,
-                           ref_rope, reference_ids, caption_counts):
-        cs, cg, cms, cmg = self.c_modulation.unbind(0)
+                           ref_rope, reference_ids, caption_counts, *, avatar_fast_kv=False, cache_caption=False):
+        caption_input = None
+        if caption is not None:
+            cs, cg, cms, cmg = self.c_modulation.unbind(0)
+            caption_input = self.norm(caption) * cs
         aas, ag, ams, amg = self.a_modulation.unbind(0)
         reference_input = None
         if reference is not None:
             rs, rg, rms, rmg = self.x_modulation[0].unbind(0)
             reference_input = self.norm(reference) * rs
         cx, ax, rx, conditions, raw_audio = self.self_attention.prepare_conditions(
-            self.norm(caption) * cs, self.norm(audio) * aas, reference_input,
+            caption_input, self.norm(audio) * aas, reference_input,
             history, audio_rope, history_rope, ref_rope, reference_ids, caption_counts,
+            avatar_fast_kv=avatar_fast_kv, cache_caption=cache_caption,
         )
-        retain_caption = getattr(self, "cache_caption", False)
+        retain_caption = not avatar_fast_kv and getattr(self, "cache_caption", False)
         cached_caption = getattr(self, "_cached_caption_output", None) if retain_caption else None
         if cached_caption is not None:
             caption = cached_caption
-        else:
+        elif caption is not None:
             if self.c_mlp is not None:
                 caption = caption + self.norm(cx) * cg
                 caption = caption + self.norm(self.c_mlp(self.norm(caption) * cms)) * cmg
             if retain_caption:
                 self._cached_caption_output = caption
         audio = audio + self.norm(ax) * ag
-        audio = audio + self.norm(self.a_mlp(self.norm(audio) * ams)) * amg
+        audio_input = self.norm(audio) * ams
+        if (avatar_fast_kv and self.self_attention.cp_group is not None and len(audio) == 25
+                and isinstance(self.a_mlp.linear_fc2, nn.Linear)):
+            # The BF16 output projection can select a different cuBLAS GEMM
+            # for 25 rows. Retain the original row sizes on every rank.
+            counts = sequence_counts(len(audio), self.self_attention.cp_group)
+            audio_mlp_out = self.a_mlp(audio_input, output_row_counts=counts)
+        else:
+            audio_mlp_out = self.a_mlp(audio_input)
+        audio = audio + self.norm(audio_mlp_out) * amg
         if reference is not None:
             reference = reference + self.norm(rx) * rg
             reference = reference + self.norm(self.x_mlp(self.norm(reference) * rms)) * rmg
         return caption, audio, reference, conditions, raw_audio
 
-    def forward(self, video, step: int, conditions, history, video_rope, history_rope):
+    def forward(self, video, step: int, conditions, history, video_rope, history_rope, *, current_start=None):
         scale, gate, mlp_scale, mlp_gate = self.x_modulation[step].unbind(0)
-        attended, kv = self.self_attention(self.norm(video) * scale, conditions, history, video_rope, history_rope)
+        attended, kv = self.self_attention(
+            self.norm(video) * scale, conditions, history, video_rope, history_rope, current_start=current_start,
+        )
         video = video + self.norm(attended) * gate
         video = video + self.norm(self.x_mlp(self.norm(video) * mlp_scale)) * mlp_gate
         return video, kv

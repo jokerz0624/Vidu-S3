@@ -60,6 +60,8 @@ transformer:
   dtype: bf16
   bf16_mlps: true
   fp8_video: true
+  avatar_fast_kv: true
+  avatar_cuda_graph: true
   compile_model: true
   cache_caption: true
 

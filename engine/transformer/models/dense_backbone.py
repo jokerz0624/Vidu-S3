@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import math
+import os
 from collections.abc import Sequence
 from pathlib import Path
 from typing import NamedTuple
@@ -15,7 +16,7 @@ from ..modules.dense import (
 )
 from ..modules.layers import CaptionEmbedding, TimestepEmbedding, renoise_avatar_head, validate_i0_renoise_t
 from ..parallel import gather_sequence, sequence_counts, split_sequence
-from ..triton_ops.rope import temporal_rotary, video_rotary
+from ..triton_ops.rope import apply_rotary, temporal_rotary, video_rotary
 from .weights import load_weights, resolve_checkpoint
 
 
@@ -36,6 +37,15 @@ class EditingGraph(NamedTuple):
     layout: EditingGraphLayout
     graph: torch.cuda.CUDAGraph
     inputs: EditingGraphInputs
+    output: Tensor
+    current: list[KV]
+
+
+class AvatarDenoiseGraph(NamedTuple):
+    key: tuple
+    graph: torch.cuda.CUDAGraph
+    video: Tensor
+    rope: object  # Keep the capture's read-only RotaryPhases alive.
     output: Tensor
     current: list[KV]
 
@@ -66,6 +76,8 @@ class ViduS3DenseBackbone(nn.Module):
         bf16_mlps: bool = False,
         cache_caption: bool = False,
         fp8_video: bool = False,
+        avatar_fast_kv: bool = False,
+        avatar_cuda_graph: bool = False,
         compile_model: bool = False,
         compile_mode: str = "max-autotune-no-cudagraphs",
     ) -> None:
@@ -84,10 +96,20 @@ class ViduS3DenseBackbone(nn.Module):
             raise ValueError(f"Mini gemm_backend must be 'int8' or 'bf16', got {gemm_backend!r}")
         self.task, self.gemm_backend = task, gemm_backend
         self.editing_graph: EditingGraph | None = None
+        self._avatar_denoise_graph: AvatarDenoiseGraph | None = None
+        self._avatar_graph_stream: torch.cuda.Stream | None = None
+        avatar_fa3_nccl = (
+            avatar and bf16_mlps
+            and os.environ.get("VIDU_ATTENTION_BACKEND", "sage") == "fa3"
+            and os.environ.get("VIDU_SEQUENCE_BACKEND", "nccl") == "nccl"
+        )
+        self.avatar_fast_kv = bool(avatar_fast_kv) and avatar_fa3_nccl
+        self.avatar_cuda_graph = bool(avatar_cuda_graph) and self.avatar_fast_kv
         self.cache_caption = bool(cache_caption)
         self._caption_cache_prompt = None
         self.compile_mode = compile_mode if compile_model and avatar else None
         self._compiled_avatar_forward = None
+        self._avatar_compile_layout = None
         self.device = torch.device("cuda", device) if isinstance(device, int) else torch.device(device or "cuda")
         if dtype != torch.bfloat16 and not (isinstance(dtype, str) and dtype.lower() == "bf16"):
             raise ValueError("Mini requires BF16 activations")
@@ -254,33 +276,32 @@ class ViduS3DenseBackbone(nn.Module):
             caption, audio, refs, cache, audio_rope, audio_history_rope, ref_rope, reference_ids,
         )
 
+        current_start = None
+        if self.avatar_fast_kv:
+            conditions, current_start = self.prepare_avatar_kv(conditions, cache, video_rope, history_rope)
+
         if prefill:
             head_tokens = head[0, :, 0].flatten(1).T
             video = split_sequence(head_tokens.to(self.device, self.dtype), self.cp_group)
-            _, new_video = self(video, 0, conditions, cache, video_rope, history_rope, write=True)
+            _, new_video = self(
+                video, 0, conditions, cache, video_rope, history_rope, write=True, current_start=current_start,
+            )
             if self.i0_renoise_t:
                 noisy = renoise_avatar_head(
                     head_tokens.to(self.device, torch.float32), self.i0_renoise_t, request.seed,
                 ).to(self.dtype)
                 _, pending_i0 = self(
                     split_sequence(noisy, self.cp_group), len(self.timesteps), conditions, cache,
-                    video_rope, history_rope, write=True,
+                    video_rope, history_rope, write=True, current_start=current_start,
                 )
         else:
             video = torch.randn((frames * height * width, channels), generator=generator, device="cpu", dtype=torch.float32)
             video = video.to(self.device, self.dtype).float()
             video = split_sequence(video, self.cp_group)
             clean_sink = self.sink_clean and chunk < self.sink_chunks
-            for step in range(len(self.timesteps) - 1, 0, -1):
-                s, t = self.timesteps[step - 1], self.timesteps[step]
-                velocity, new_video = self(
-                    video.to(self.dtype), step, conditions, cache, video_rope, history_rope,
-                    write=not clean_sink and step == 1,
-                )
-                video = video + velocity * (s - t)
-            video = video.to(self.dtype)
-            if clean_sink:
-                _, new_video = self(video, 0, conditions, cache, video_rope, history_rope, write=True)
+            video, new_video = self.avatar_denoise(
+                video, conditions, cache, video_rope, history_rope, clean_sink, current_start=current_start,
+            )
 
         cache = (*cache, ChunkKV(new_video, new_audio))
         if len(cache) > self.sink_chunks + self.window_chunks:
@@ -295,25 +316,86 @@ class ViduS3DenseBackbone(nn.Module):
     def prepare_conditions(
         self, caption, audio, refs, cache, audio_rope, audio_history_rope, ref_rope, reference_ids,
     ):
-        if self.cache_caption and caption is not self._caption_cache_prompt:
+        caption_hit = self.cache_caption and caption is self._caption_cache_prompt
+        if self.avatar_fast_kv:
+            if not caption_hit:
+                self._caption_cache_prompt = None
+        elif self.cache_caption and not caption_hit:
             for block in self.vidu_blocks:
                 block.cache_caption = block.self_attention.cache_caption = True
                 block._cached_caption_output = None
                 block.self_attention._cached_caption = None
             self._caption_cache_prompt = caption
         caption_counts = sequence_counts(len(caption), self.cp_group)
-        caption_tokens = self.c_embed(split_sequence(caption, self.cp_group))
-        audio_tokens = self.a_embed(split_sequence(audio, self.cp_group))
+        caption_tokens = (None if self.avatar_fast_kv and caption_hit
+                          else self.c_embed(split_sequence(caption, self.cp_group)))
+        audio_tokens = self.a_embed(audio if self.avatar_fast_kv else split_sequence(audio, self.cp_group))
         reference_tokens = self.patch_embed(split_sequence(torch.cat(refs), self.cp_group)) if refs else None
         conditions, new_audio = [], []
         for i, block in enumerate(self.vidu_blocks):
             caption_tokens, audio_tokens, reference_tokens, condition, raw_audio = block.prepare_conditions(
                 caption_tokens, audio_tokens, reference_tokens,
                 [part.audio[i] for part in cache], audio_rope, audio_history_rope, ref_rope, reference_ids, caption_counts,
+                avatar_fast_kv=self.avatar_fast_kv, cache_caption=self.cache_caption,
             )
             conditions.append(condition)
             new_audio.append(raw_audio)
+        if self.avatar_fast_kv and self.cache_caption:
+            self._caption_cache_prompt = caption
         return conditions, new_audio
+
+    def prepare_avatar_kv(self, conditions, cache, video_rope, history_rope):
+        reference = conditions[0].reference
+        reference_tokens = 0 if reference is None else len(reference.key)
+        history_tokens = len(history_rope.cos)
+        current_start = reference_tokens + history_tokens
+        current_end = current_start + len(video_rope.cos)
+        prefix_len = current_end + len(conditions[0].audio.key)
+        # Reuse marked tensors only when their dynamic bounds still apply.
+        buffers = self._avatar_static_kv_bufs if prefix_len == self._avatar_static_kv_prefix_len else ()
+        prepared = []
+        for i, (block, cond) in enumerate(zip(self.vidu_blocks, conditions)):
+            shape = (current_end + len(cond.audio.key) + len(cond.caption.key), *cond.caption.key.shape[1:])
+            kv = buffers[i] if buffers else None
+            if kv is None or kv.key.shape != shape:
+                kv = KV(cond.caption.key.new_empty(shape), cond.caption.value.new_empty(shape))
+            if cond.reference is not None:
+                kv.key[:reference_tokens].copy_(cond.reference.key)
+                kv.value[:reference_tokens].copy_(cond.reference.value)
+            offset = reference_tokens
+            for chunk in cache:
+                raw = chunk.video[i]
+                end = offset + len(raw.key)
+                kv.key[offset:end].copy_(raw.key)
+                kv.value[offset:end].copy_(raw.value)
+                offset = end
+            if history_tokens:
+                history = kv.key[reference_tokens:current_start]
+                embedding = block.self_attention.r_embed
+                bias = None if embedding is None else embedding.weight[0]
+                apply_rotary(history, history_rope, add_bias=bias, out=history)
+            audio_end = current_end + len(cond.audio.key)
+            kv.key[current_end:audio_end].copy_(cond.audio.key)
+            kv.value[current_end:audio_end].copy_(cond.audio.value)
+            kv.key[audio_end:].copy_(cond.caption.key)
+            kv.value[audio_end:].copy_(cond.caption.value)
+            prepared.append(kv)
+        if self.compile_mode is not None and len(cache) == self.sink_chunks + self.window_chunks:
+            min_len = prefix_len + 1
+            max_len = prefix_len + len(self.c_embed.y_embedding)
+            for kv in prepared:
+                if kv.key.shape != kv.value.shape or not min_len <= len(kv.key) <= max_len:
+                    raise ValueError("Prepared Avatar K/V shape is outside the caption capacity")
+                self._mark_avatar_kv_dynamic(kv, min_len, max_len)
+        self._avatar_static_kv_bufs = tuple(prepared)
+        self._avatar_static_kv_prefix_len = prefix_len
+        return self._avatar_static_kv_bufs, current_start
+
+    @staticmethod
+    def _mark_avatar_kv_dynamic(kv: KV, min_len: int, max_len: int) -> None:
+        for tensor in kv:
+            if 0 not in getattr(tensor, "_dynamo_dynamic_indices", ()):
+                torch._dynamo.mark_dynamic(tensor, 0, min=min_len, max=max_len)
 
     def infer_editing(self, request: ViduS3EditingBackboneRequest) -> ViduS3BackboneOutput:
         prefill = request.mode == "prefill"
@@ -395,24 +477,56 @@ class ViduS3DenseBackbone(nn.Module):
         self.grid, self.generator = grid, generator
         return ViduS3BackboneOutput(video.T.reshape(1, channels, 1, height, width).contiguous())
 
-    def forward(self, video, step: int, conditions, cache, video_rope, history_rope, *, write: bool):
+    def forward(self, video, step: int, conditions, cache, video_rope, history_rope, *, write: bool,
+                current_start: int | None = None):
+        full_window = len(cache) == self.sink_chunks + self.window_chunks
+        if current_start is not None:
+            if self.compile_mode is not None and full_window:
+                current_end = current_start + len(video_rope.cos)
+                if all(kv.key.shape == kv.value.shape and len(kv.key) > current_end for kv in conditions):
+                    layout = (
+                        video.shape, video.dtype, video.device, current_start, len(conditions),
+                        tuple((kv.key.shape[1:], kv.key.dtype, kv.key.device) for kv in conditions),
+                    )
+                    if getattr(self, "_avatar_compile_layout", None) is None:
+                        self._avatar_compile_layout = layout
+                    if layout == self._avatar_compile_layout:
+                        if self._compiled_avatar_forward is None:
+                            from torch._inductor import config as inductor_config, list_mode_options
+
+                            if (inductor_config.triton.cudagraphs
+                                    or list_mode_options(self.compile_mode).get("triton.cudagraphs")):
+                                raise ValueError("Avatar fast KV requires a compile mode with CUDA Graphs disabled")
+                            self._compiled_avatar_forward = torch.compile(
+                                self.forward_avatar_prepared, mode=self.compile_mode, dynamic=False, fullgraph=True,
+                            )
+                        return self._compiled_avatar_forward(video, step, conditions, video_rope, current_start, write=write)
+            return self.forward_avatar_prepared(video, step, conditions, video_rope, current_start, write=write)
         forward = self.forward_avatar
-        if self.compile_mode is not None and len(cache) == self.sink_chunks + self.window_chunks:
+        if self.compile_mode is not None and full_window:
             c_len = len(conditions[0].caption.key)
             c_max = len(self.c_embed.y_embedding)
             if not 1 <= c_len <= c_max:
                 raise ValueError("Prompt length is outside the checkpoint's caption capacity")
             if c_len >= 2:
                 for cond in conditions:
-                    for tensor in cond.caption:
-                        if 0 not in getattr(tensor, "_dynamo_dynamic_indices", ()):
-                            torch._dynamo.mark_dynamic(tensor, 0, min=2, max=c_max)
+                    self._mark_avatar_kv_dynamic(cond.caption, 2, c_max)
             if self._compiled_avatar_forward is None:
                 self._compiled_avatar_forward = torch.compile(
                     self.forward_avatar, mode=self.compile_mode, dynamic=False,
                 )
             forward = self._compiled_avatar_forward
         return forward(video, step, conditions, cache, video_rope, history_rope, write=write)
+
+    def forward_avatar_prepared(self, video, step: int, prepared_kv: tuple[KV, ...], video_rope, current_start: int,
+                                *, write: bool):
+        video = self.patch_embed(video)
+        saved = []
+        for block, kv in zip(self.vidu_blocks, prepared_kv):
+            video, raw = block(video, step, kv, (), video_rope, None, current_start=current_start)
+            if write:
+                saved.append(raw)
+        return self.final_layer(video, step), saved
 
     def forward_avatar(self, video, step, conditions, cache, video_rope, history_rope, *, write):
         video = self.patch_embed(video)
@@ -484,7 +598,71 @@ class ViduS3DenseBackbone(nn.Module):
         current = [KV(kv.key.clone(), kv.value.clone()) for kv in entry.current]
         return entry.output.clone(), current
 
+    def _avatar_denoise_body(self, video, conditions, cache, video_rope, history_rope, clean_sink, current_start):
+        for step in range(len(self.timesteps) - 1, 0, -1):
+            s, t = self.timesteps[step - 1], self.timesteps[step]
+            velocity, new_video = self(
+                video.to(self.dtype), step, conditions, cache, video_rope, history_rope,
+                write=not clean_sink and step == 1, current_start=current_start,
+            )
+            video = video + velocity * (s - t)
+        video = video.to(self.dtype)
+        if clean_sink:
+            _, new_video = self(
+                video, 0, conditions, cache, video_rope, history_rope, write=True, current_start=current_start,
+            )
+        return video, new_video
+
+    def _clear_avatar_denoise_graph(self) -> None:
+        if getattr(self, "_avatar_denoise_graph", None) is not None:
+            torch.cuda.synchronize(self.device)
+            self._avatar_denoise_graph = None
+
+    def avatar_denoise(self, video, conditions, cache, video_rope, history_rope, clean_sink=False, *,
+                       current_start=None):
+        full_window = len(cache) == self.sink_chunks + self.window_chunks
+        if getattr(self, "avatar_cuda_graph", False) and current_start is not None and full_window and not clean_sink:
+            kv_ptrs = tuple((kv.key.data_ptr(), kv.value.data_ptr()) for kv in conditions)
+            key = (
+                video.shape, video.dtype, self.grid, current_start,
+                len(history_rope.cos), len(conditions[0].key), tuple(conditions[0].key.shape[1:]),
+                video_rope.cos.shape, kv_ptrs,
+            )
+            entry = getattr(self, "_avatar_denoise_graph", None)
+            if entry is None or entry.key != key:
+                self._clear_avatar_denoise_graph()
+                static_video = torch.empty_like(video)
+                static_video.copy_(video)
+                static_rope = video_rope
+                with torch.cuda.device(video.device):
+                    caller = torch.cuda.current_stream(video.device)
+                    if getattr(self, "_avatar_graph_stream", None) is None:
+                        self._avatar_graph_stream = torch.cuda.Stream(device=video.device)
+                    stream = self._avatar_graph_stream
+                    stream.wait_stream(caller)
+                    with torch.cuda.stream(stream):
+                        for _ in range(2):
+                            self._avatar_denoise_body(
+                                static_video, conditions, cache, static_rope, history_rope, False, current_start,
+                            )
+                    caller.wait_stream(stream)
+                    graph = torch.cuda.CUDAGraph()
+                    with torch.cuda.graph(graph, stream=stream):
+                        out_video, out_new_kv = self._avatar_denoise_body(
+                            static_video, conditions, cache, static_rope, history_rope, False, current_start,
+                        )
+                entry = self._avatar_denoise_graph = AvatarDenoiseGraph(
+                    key, graph, static_video, static_rope, out_video, out_new_kv,
+                )
+            entry.video.copy_(video)
+            entry.graph.replay()
+            return entry.output.clone(), [KV(kv.key.clone(), kv.value.clone()) for kv in entry.current]
+        return self._avatar_denoise_body(video, conditions, cache, video_rope, history_rope, clean_sink, current_start)
+
     def reset(self) -> None:
+        self._clear_avatar_denoise_graph()
+        self._avatar_static_kv_bufs: tuple[KV, ...] = ()
+        self._avatar_static_kv_prefix_len = None
         self._caption_cache_prompt = None
         if self.vidu_blocks is not None:
             for block in self.vidu_blocks:
@@ -499,6 +677,8 @@ class ViduS3DenseBackbone(nn.Module):
 
     def release(self) -> None:
         self.editing_graph = None
+        self._clear_avatar_denoise_graph()
+        self._avatar_graph_stream = None
         if self.task == "avatar":
             self.a_embed = None
         self.patch_embed = self.c_embed = self.timestep_embed = None
