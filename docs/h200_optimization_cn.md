@@ -301,6 +301,30 @@
 
 ---
 
+## Commit 12：固定容量静态 KV + FA3 `cache_seqlens` 与跨会话图复用——【高频变长 Prompt 零重捕】
+
+> [!IMPORTANT]
+> **根治直播高频变长 Prompt（眨眼 / VAD / 动作切换）与跨会话 `ch=6` 的 Backbone CUDA Graph 重捕尖峰**  
+> 在原 Commit 9 的单槽位静态 KV 基础上，改为 **固定容量静态缓冲 + GPU `int32` 标量张量 `valid_kv_len` + FA3 `flash_attn_with_kvcache(..., cache_seqlens=valid_kv_len)`**，并让稳态图跨 `reset()` 复用：
+> - **2 卡 `serial2`**：`ch=6` 跨会话首次稳态从 **`1,121.5 ms` 降至 `393.6 ms`（`-727.9 ms`）**；连续 6 块不同长度 Prompt 切换（`481–614` token）全程 **`1` 次捕获（0 次重捕）**、单块稳定在 **`414.8–419.4 ms`**（稳态中位 `390.9 ms`）。
+> - **4 卡 `serial4`（全容量 Wan2.2）**：`ch=6` 跨会话首次稳态从 **`585.6 ms` 降至 `348.5 ms`（`-237.1 ms`）**；连续 6 块不同长度切换全程 **`1` 次捕获（0 次重捕）**、单块 **`373.8–416.7 ms`**（稳态中位 **`350.8 ms`** / P90 `354.2 ms`）。
+
+### 思路与原理
+1. **固定容量静态 KV + FA3 硬件 `cache_seqlens`**：稳态 `full_window` 下默认按 `1024` caption token 预分配 `_avatar_static_kv_bufs`（若超 `1024` 再按 2 倍幂安全扩容并在重分配前同步释放旧图）；每块仅原地覆写有效 caption 并 `.fill_(valid_len)` 更新 GPU `int32` 标量张量 `_avatar_valid_kv_len`。`vidu::avatar_slot_attention` 通过 `flash_attn_with_kvcache(..., cache_seqlens=valid_kv_len, causal=False, num_splits=1)` 让硬件仅计算 `[0 : valid_kv_len]` 有效前缀，尾部空闲槽位哪怕灌满 `NaN` 亦严格逐 bit 一致（`max_abs_diff = 0.0`）。
+2. **跨会话/热切形象复用稳态图**：前 6 块非稳态（`ch=0..5`）改用临时缓冲，不再覆盖稳态静态缓冲；`reset()` 仅重置会话状态，保留静态 KV 与已捕获图（与 `ViduS3DenseRefiner` 及 `Wan2.2 fastpath_graph` 生命周期一致，`release()` 时统一释放）。
+3. **自动兼容无 varlen 编译的精简 FA3 wheel**：通过 `fa3_supports_varlen()` 检测 `flash_attn_config` 中的 `FLASHATTENTION_DISABLE_VARLEN`，不支持时自动平滑回退到原紧分配路径（不报错）；若需启用零重捕路径，编译 FA3 时保持 `FLASH_ATTENTION_DISABLE_VARLEN=FALSE` 即可。
+
+### 实测数据（SM90 完整 24 层全链路，3 会话共 76 块 + 12 次多长度 Prompt 切换）
+
+| 配置（全链路 24 层，6 种长度 `481–614` token） | `ch=6` 跨会话（旧 → 新） | 连续 6 块变长切换单块耗时 | 稳态中位 / P90 | 总捕获次数（重捕） | 精度（NaN 尾压测） |
+| :--- | ---: | ---: | ---: | :---: | :---: |
+| **2 卡 `serial2` (LightVAE + Refiner FP8)** | `1,121.5 →` **`393.6 ms`** | **`414.8–419.4 ms`** | **`390.9 / 397.5 ms`** | **`1`（0 重捕）** | **`max_abs_diff = 0.0`** |
+| **4 卡 `serial4` (Full Wan2.2 `halo=3`)** | `585.6 →` **`348.5 ms`** | **`373.8–416.7 ms`** | **`350.8 / 354.2 ms`** | **`1`（0 重捕）** | **`max_abs_diff = 0.0`** |
+
+- **纯 CUDA Graph Replay 72 次注意力净开销**（`24 层 × 3 步`，对比原紧分配 `flash_attn_func`）：2 卡（`H=16`）仅 **`+0.194 ms/块`**，4 卡（`H=8`）仅 **`+0.442 ms/块`**。
+
+---
+
 ## 所有可实时配置总览（H200 / SM90）
 
 | 推荐场景 | 模型 | 卡数 | 精度 | 解码器 | 整块均值 / P90 | 实时余量 | 单卡净显存 | 画质定位 | 配置文件 |

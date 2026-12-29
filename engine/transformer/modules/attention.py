@@ -7,6 +7,39 @@ from flash_attn import flash_attn_func
 from sageattention import sageattn_qk_int8_pv_fp8_cuda, sageattn_qk_int8_pv_fp8_cuda_sm90
 from torch import Tensor
 
+_FA3_KVCACHE_FN = None
+
+
+def fa3_supports_varlen() -> bool:
+    """Return True when the active FA3 backend was compiled with varlen/seqused_k support."""
+    if os.environ.get("VIDU_ATTENTION_BACKEND", "sage") != "fa3":
+        return False
+    try:
+        import flash_attn_config
+
+        if flash_attn_config.CONFIG.get("build_flags", {}).get("FLASHATTENTION_DISABLE_VARLEN", False):
+            return False
+    except ImportError:
+        pass
+    try:
+        from flash_attn_3.flash_attn_interface import flash_attn_with_kvcache
+
+        return callable(flash_attn_with_kvcache)
+    except ImportError:
+        return False
+
+
+def fa3_kvcache_attention(q: Tensor, k_cache: Tensor, v_cache: Tensor, cache_seqlens: Tensor) -> Tensor:
+    """Run FA3 non-causal attention over the valid prefix [0 : cache_seqlens] of fixed-capacity KV buffers."""
+    global _FA3_KVCACHE_FN
+    if _FA3_KVCACHE_FN is None:
+        from flash_attn_3.flash_attn_interface import flash_attn_with_kvcache
+
+        _FA3_KVCACHE_FN = flash_attn_with_kvcache
+    return _FA3_KVCACHE_FN(
+        q, k_cache, v_cache, cache_seqlens=cache_seqlens, causal=False, num_splits=1,
+    )
+
 
 def sage_attention(q: Tensor, k: Tensor, v: Tensor, *, tensor_layout: str = "NHD") -> Tensor:
     backend = os.environ.get("VIDU_ATTENTION_BACKEND", "sage")

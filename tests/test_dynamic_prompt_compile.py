@@ -87,8 +87,11 @@ def test_reuses_graph_across_prompt_lengths(backbone, monkeypatch):
 
 def test_prepare_avatar_kv_reuses_buffers_and_marks_dynamic(backbone):
     backbone.vidu_blocks = [SimpleNamespace(self_attention=SimpleNamespace(r_embed=None))]
+    backbone._avatar_varlen_kv = False
     backbone._avatar_static_kv_bufs = ()
     backbone._avatar_static_kv_prefix_len = None
+    backbone._avatar_static_kv_caption_cap = 0
+    backbone._avatar_valid_kv_len = None
     video_rope = SimpleNamespace(cos=torch.zeros(5, 2))
     history_rope = SimpleNamespace(cos=torch.zeros(4, 2))
     cache = (ChunkKV([_kv(4)], [_kv(3)]),)
@@ -97,15 +100,15 @@ def test_prepare_avatar_kv_reuses_buffers_and_marks_dynamic(backbone):
     cond_b = [Conditions(None, _kv(3), _kv(31))]
 
     with patch("engine.transformer.models.dense_backbone.apply_rotary", side_effect=lambda x, *a, **kw: x):
-        bufs_1, start_1 = backbone.prepare_avatar_kv(cond_a, cache, video_rope, history_rope)
-        bufs_2, start_2 = backbone.prepare_avatar_kv(cond_a2, cache, video_rope, history_rope)
-        bufs_3, start_3 = backbone.prepare_avatar_kv(cond_b, cache, video_rope, history_rope)
+        bufs_1, start_1, vlen_1 = backbone.prepare_avatar_kv(cond_a, cache, video_rope, history_rope)
+        bufs_2, start_2, vlen_2 = backbone.prepare_avatar_kv(cond_a2, cache, video_rope, history_rope)
+        bufs_3, start_3, vlen_3 = backbone.prepare_avatar_kv(cond_b, cache, video_rope, history_rope)
 
     assert start_1 == start_2 == start_3 == 4
-    # Same caption length reuses static buffers in place (same data_ptr for CUDA Graph stability).
+    assert vlen_1 is vlen_2 is vlen_3 is None
+    # Non-varlen fallback: same caption length reuses static buffers; different length reallocates.
     assert bufs_1[0].key.data_ptr() == bufs_2[0].key.data_ptr()
     assert bufs_1[0].value.data_ptr() == bufs_2[0].value.data_ptr()
-    # Different caption length reallocates and marks dynamic bounds cleanly.
     assert bufs_3[0].key.data_ptr() != bufs_1[0].key.data_ptr()
     assert bufs_3[0].key.shape[0] == 4 + 5 + 3 + 31
     for kv in (bufs_1[0], bufs_3[0]):
@@ -114,15 +117,73 @@ def test_prepare_avatar_kv_reuses_buffers_and_marks_dynamic(backbone):
             assert {(r.dim, r.min, r.max) for r in tensor._dynamo_dynamic_range} == {(0, 13, 12 + 4096)}
 
 
-def test_avatar_denoise_cuda_graph_capture_replace_and_reset(backbone):
+def test_prepare_avatar_kv_varlen_fixed_capacity_and_growth(backbone):
+    backbone.vidu_blocks = [SimpleNamespace(self_attention=SimpleNamespace(r_embed=None))]
+    backbone.device = torch.device("cpu")
+    backbone._avatar_varlen_kv = True
+    backbone._avatar_static_kv_bufs = ()
+    backbone._avatar_static_kv_prefix_len = None
+    backbone._avatar_static_kv_caption_cap = 0
+    backbone._avatar_valid_kv_len = None
+    backbone._avatar_denoise_graph = None
+    video_rope = SimpleNamespace(cos=torch.zeros(5, 2))
+    history_rope = SimpleNamespace(cos=torch.zeros(4, 2))
+    cache = (ChunkKV([_kv(4)], [_kv(3)]),)
+
+    with patch("engine.transformer.models.dense_backbone.apply_rotary", side_effect=lambda x, *a, **kw: x):
+        # Multiple prompt lengths within initial capacity (1024) reuse the exact same buffer and valid_kv_len ptr.
+        bufs_1, start_1, vlen_1 = backbone.prepare_avatar_kv(
+            [Conditions(None, _kv(3), _kv(469))], cache, video_rope, history_rope,
+        )
+        ptr_k, ptr_v, ptr_len = bufs_1[0].key.data_ptr(), bufs_1[0].value.data_ptr(), vlen_1.data_ptr()
+        assert start_1 == 4
+        assert bufs_1[0].key.shape[0] == 12 + 1024
+        assert vlen_1.dtype == torch.int32 and vlen_1.tolist() == [12 + 469]
+
+        for clen in (486, 469, 19, 1024, 1, 530):
+            cond = [Conditions(None, _kv(3), _kv(clen))]
+            bufs, start, vlen = backbone.prepare_avatar_kv(cond, cache, video_rope, history_rope)
+            assert start == 4
+            assert bufs[0].key.data_ptr() == ptr_k
+            assert bufs[0].value.data_ptr() == ptr_v
+            assert vlen.data_ptr() == ptr_len
+            assert vlen.tolist() == [12 + clen]
+            torch.testing.assert_close(bufs[0].key[12:12 + clen], cond[0].caption.key)
+            torch.testing.assert_close(bufs[0].value[12:12 + clen], cond[0].caption.value)
+
+        # Transient pre-steady chunks (not full_window) never clobber the persistent steady-state buffers.
+        pre_bufs, _, pre_vlen = backbone.prepare_avatar_kv(
+            [Conditions(None, _kv(3), _kv(19))], (), video_rope, SimpleNamespace(cos=torch.zeros(0, 2)),
+        )
+        assert pre_vlen is None
+        assert pre_bufs[0].key.data_ptr() != ptr_k
+        assert backbone._avatar_static_kv_bufs[0].key.data_ptr() == ptr_k
+
+        # Exceeding 1024 grows capacity cleanly to 2048.
+        bufs_big, _, vlen_big = backbone.prepare_avatar_kv(
+            [Conditions(None, _kv(3), _kv(1500))], cache, video_rope, history_rope,
+        )
+        assert bufs_big[0].key.shape[0] == 12 + 2048
+        assert bufs_big[0].key.data_ptr() != ptr_k
+        assert vlen_big.data_ptr() == ptr_len
+        assert vlen_big.tolist() == [12 + 1500]
+
+
+def test_avatar_denoise_cuda_graph_zero_recapture_across_prompts_and_reset(backbone):
     backbone.device = torch.device("cpu")
     backbone.dtype = torch.float32
     backbone.timesteps = (0.0, 0.5, 1.0)
     backbone.grid = (2, 2)
+    backbone.task = "avatar"
     backbone.avatar_cuda_graph = True
+    backbone._avatar_varlen_kv = True
     backbone._avatar_denoise_graph = None
     backbone._avatar_graph_stream = None
-    backbone.vidu_blocks = None
+    backbone._avatar_static_kv_bufs = ()
+    backbone._avatar_static_kv_prefix_len = None
+    backbone._avatar_static_kv_caption_cap = 0
+    backbone._avatar_valid_kv_len = None
+    backbone.vidu_blocks = [SimpleNamespace(self_attention=SimpleNamespace(r_embed=None))]
 
     events = []
 
@@ -142,20 +203,19 @@ def test_avatar_denoise_cuda_graph_capture_replace_and_reset(backbone):
             self.replays += 1
             events.append("replay")
 
-    def fake_body(video, conditions, cache, video_rope, history_rope, clean_sink, current_start):
-        events.append(("body", len(conditions[0].key)))
+    def fake_body(video, conditions, cache, video_rope, history_rope, clean_sink, current_start, valid_kv_len=None):
+        events.append(("body", len(conditions[0].key), None if valid_kv_len is None else int(valid_kv_len.item())))
         return video + 1.0, [KV(torch.ones(2, 2, 4), torch.full((2, 2, 4), 2.0))]
 
     backbone._avatar_denoise_body = fake_body
     video = torch.zeros(5, 4)
     video_rope = SimpleNamespace(cos=torch.zeros(5, 2))
     history_rope = SimpleNamespace(cos=torch.zeros(4, 2))
-    cond_a = (_kv(30),)
-    cond_b = (_kv(42),)
-    cache = (None,)
+    cache = (ChunkKV([_kv(4)], [_kv(3)]),)
     syncs = []
 
     with (
+        patch("engine.transformer.models.dense_backbone.apply_rotary", side_effect=lambda x, *a, **kw: x),
         patch("torch.cuda.device", return_value=nullcontext()),
         patch("torch.cuda.current_stream", return_value=FakeStream()),
         patch("torch.cuda.Stream", FakeStream),
@@ -164,23 +224,43 @@ def test_avatar_denoise_cuda_graph_capture_replace_and_reset(backbone):
         patch("torch.cuda.graph", return_value=nullcontext()),
         patch("torch.cuda.synchronize", side_effect=lambda dev=None: syncs.append(dev)),
     ):
-        out1, kv1 = backbone.avatar_denoise(video, cond_a, cache, video_rope, history_rope, current_start=4)
+        # Capture once at first steady prompt length (469).
+        bufs, start, vlen = backbone.prepare_avatar_kv([Conditions(None, _kv(3), _kv(469))], cache, video_rope, history_rope)
+        out1, kv1 = backbone.avatar_denoise(video, bufs, cache, video_rope, history_rope, current_start=start, valid_kv_len=vlen)
         g1 = backbone._avatar_denoise_graph.graph
-        # Same static buffer pointers replay without recapturing.
-        out2, kv2 = backbone.avatar_denoise(video, cond_a, cache, video_rope, history_rope, current_start=4)
-        assert backbone._avatar_denoise_graph.graph is g1
-        assert g1.replays == 2
         assert out1.data_ptr() != backbone._avatar_denoise_graph.output.data_ptr()
         assert kv1[0].key.data_ptr() != backbone._avatar_denoise_graph.current[0].key.data_ptr()
 
-        # Prompt length change replaces the single active graph after synchronizing.
-        backbone.avatar_denoise(video, cond_b, cache, video_rope, history_rope, current_start=4)
-        g2 = backbone._avatar_denoise_graph.graph
-        assert g2 is not g1
-        assert g2.replays == 1
-        assert len(syncs) == 1
+        # Rapid blink / VAD / action prompt length switching: ZERO recaptures!
+        for clen in (486, 469, 312, 486, 469, 19, 1024):
+            bufs, start, vlen = backbone.prepare_avatar_kv([Conditions(None, _kv(3), _kv(clen))], cache, video_rope, history_rope)
+            backbone.avatar_denoise(video, bufs, cache, video_rope, history_rope, current_start=start, valid_kv_len=vlen)
+            assert backbone._avatar_denoise_graph.graph is g1
+        assert g1.replays == 8
+        assert len(syncs) == 0
 
-        # reset() clears the active graph after synchronizing.
+        # Across session reset() + transient pre-steady chunk, returning to full_window STILL reuses g1 (0 recaptures)!
         backbone.reset()
+        backbone.grid = (2, 2)
+        assert backbone._avatar_denoise_graph.graph is g1
+        backbone.prepare_avatar_kv([Conditions(None, _kv(3), _kv(19))], (), video_rope, SimpleNamespace(cos=torch.zeros(0, 2)))
+        bufs, start, vlen = backbone.prepare_avatar_kv([Conditions(None, _kv(3), _kv(469))], cache, video_rope, history_rope)
+        backbone.avatar_denoise(video, bufs, cache, video_rope, history_rope, current_start=start, valid_kv_len=vlen)
+        assert backbone._avatar_denoise_graph.graph is g1
+        assert g1.replays == 9
+        assert len(syncs) == 0
+
+        # Growing beyond 1024 synchronizes, retires g1, and captures once at capacity 2048.
+        bufs, start, vlen = backbone.prepare_avatar_kv([Conditions(None, _kv(3), _kv(1500))], cache, video_rope, history_rope)
         assert backbone._avatar_denoise_graph is None
+        assert len(syncs) == 1
+        backbone.avatar_denoise(video, bufs, cache, video_rope, history_rope, current_start=start, valid_kv_len=vlen)
+        g2 = backbone._avatar_denoise_graph.graph
+        assert g2 is not g1 and g2.replays == 1
+
+        # release() synchronizes and frees both graph and static KV buffers.
+        backbone.release()
+        assert backbone._avatar_denoise_graph is None
+        assert backbone._avatar_static_kv_bufs == ()
+        assert backbone._avatar_valid_kv_len is None
         assert len(syncs) == 2

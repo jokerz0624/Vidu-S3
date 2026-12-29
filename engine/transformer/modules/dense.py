@@ -12,7 +12,7 @@ from torch.nn import functional as F
 
 from ..parallel import gather_heads, heads_to_sequence, sequence_counts, sequence_to_heads
 from ..triton_ops.rope import RotaryPhases, apply_rotary
-from .attention import sage_attention
+from .attention import fa3_kvcache_attention, sage_attention
 from .layers import AdaLN, GatedMLP
 from .quantized import Int8Linear
 
@@ -36,16 +36,19 @@ class Conditions(NamedTuple):
 @torch.library.custom_op("vidu::avatar_slot_attention", mutates_args=("k_buf", "v_buf"), device_types="cuda")
 def avatar_slot_attention(
     q_rot: Tensor, raw_k: Tensor, raw_v: Tensor, cos: Tensor, sin: Tensor,
-    widths: list[int], bias: Tensor | None, k_buf: Tensor, v_buf: Tensor, current_start: int,
+    widths: list[int], bias: Tensor | None, k_buf: Tensor, v_buf: Tensor,
+    current_start: int, valid_kv_len: Tensor | None = None,
 ) -> Tensor:
     end = current_start + len(raw_k)
     apply_rotary(raw_k, RotaryPhases(cos, sin, tuple(widths)), add_bias=bias, out=k_buf[current_start:end])
     v_buf[current_start:end].copy_(raw_v)
+    if valid_kv_len is not None:
+        return fa3_kvcache_attention(q_rot[None], k_buf[None], v_buf[None], valid_kv_len)[0]
     return sage_attention(q_rot[None], k_buf[None], v_buf[None])[0]
 
 
 @avatar_slot_attention.register_fake
-def _(q_rot, raw_k, raw_v, cos, sin, widths, bias, k_buf, v_buf, current_start):
+def _(q_rot, raw_k, raw_v, cos, sin, widths, bias, k_buf, v_buf, current_start, valid_kv_len=None):
     return q_rot.new_empty(q_rot.shape)
 
 
@@ -183,7 +186,7 @@ class DenseAttention(nn.Module):
         return caption_out, audio_out, reference_out, Conditions(ref_kv, audio_kv, KV(ck, cv)), raw_audio
 
     def forward(self, video, conditions: Conditions | KV, history: list[KV], video_rope, history_rope,
-                *, current_start: int | None = None):
+                *, current_start: int | None = None, valid_kv_len: Tensor | None = None):
         counts = sequence_counts(video_rope.cos.shape[0], self.cp_group)
         qkv = self.x_qkv(video).unflatten(-1, (self.heads, 3, self.head_dim))
         q, k, v = sequence_to_heads(qkv, counts, self.cp_group).unbind(-2)
@@ -196,7 +199,8 @@ class DenseAttention(nn.Module):
                 q = q + identity
             cos, sin, widths = video_rope
             out = avatar_slot_attention(
-                q, k, v, cos, sin, list(widths), identity, conditions.key, conditions.value, current_start,
+                q, k, v, cos, sin, list(widths), identity, conditions.key, conditions.value,
+                current_start, valid_kv_len,
             )
             return self.x_proj(heads_to_sequence(out, counts, self.cp_group).flatten(1)), current
         k = apply_rotary(k, video_rope)
@@ -354,10 +358,12 @@ class DenseBlock(nn.Module):
             reference = reference + self.norm(self.x_mlp(self.norm(reference) * rms)) * rmg
         return caption, audio, reference, conditions, raw_audio
 
-    def forward(self, video, step: int, conditions, history, video_rope, history_rope, *, current_start=None):
+    def forward(self, video, step: int, conditions, history, video_rope, history_rope,
+                *, current_start=None, valid_kv_len: Tensor | None = None):
         scale, gate, mlp_scale, mlp_gate = self.x_modulation[step].unbind(0)
         attended, kv = self.self_attention(
-            self.norm(video) * scale, conditions, history, video_rope, history_rope, current_start=current_start,
+            self.norm(video) * scale, conditions, history, video_rope, history_rope,
+            current_start=current_start, valid_kv_len=valid_kv_len,
         )
         video = video + self.norm(attended) * gate
         video = video + self.norm(self.x_mlp(self.norm(video) * mlp_scale)) * mlp_gate

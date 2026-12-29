@@ -300,6 +300,30 @@ Baseline measurements of the upstream **2+2 split on 4 × SM90**:
 
 ---
 
+## Commit 12: Fixed-Capacity Static KV + FA3 `cache_seqlens` & Cross-Session Graph Reuse — [Zero Recaptures Across Live Variable-Length Prompts]
+
+> [!IMPORTANT]
+> **Eliminates Backbone CUDA Graph recapture spikes on frequent live prompt switches (blink / VAD / action updates) and cross-session `ch=6` restarts**  
+> Upgrades Commit 9's tight static KV buffers to **fixed-capacity buffers + a 1-element GPU `int32` tensor `valid_kv_len` + FA3 `flash_attn_with_kvcache(..., cache_seqlens=valid_kv_len)`**, while preserving the captured steady-state graph across `reset()`:
+> - **2-GPU `serial2`**: Post-reset `ch=6` drops from **`1,121.5 ms` to `393.6 ms` (`-727.9 ms`)**; 6 consecutive different-length prompt switches (`481–614` tokens) run with **`1` total capture (`0` recaptures)** at **`414.8–419.4 ms`/chunk** (steady median `390.9 ms`).
+> - **4-GPU `serial4` (Full Wan2.2)**: Post-reset `ch=6` drops from **`585.6 ms` to `348.5 ms` (`-237.1 ms`)**; 6 consecutive different-length switches run with **`1` total capture (`0` recaptures)** at **`373.8–416.7 ms`/chunk** (steady median **`350.8 ms`** / P90 `354.2 ms`).
+
+### Design & Rationale
+1. **Fixed-capacity static KV + hardware `cache_seqlens`**: At steady `full_window`, pre-allocates `_avatar_static_kv_bufs` with an initial `1024`-token caption capacity (growing by powers of two only if a prompt exceeds capacity, synchronizing and retiring the old graph first). Each chunk overwrites the active caption slice in place and updates `_avatar_valid_kv_len.fill_(valid_len)`. `vidu::avatar_slot_attention` invokes `flash_attn_with_kvcache(..., cache_seqlens=valid_kv_len, causal=False, num_splits=1)`, attending strictly over `[0 : valid_kv_len]` — bit-exact (`max_abs_diff = 0.0`) even when unused tail slots are poisoned with `NaN`.
+2. **Cross-session graph persistence**: Pre-steady chunks (`ch=0..5`) use transient buffers so they never clobber the persistent steady-state KV buffers; `reset()` clears only per-session state while keeping the static buffers and captured graph alive until `release()` (matching `ViduS3DenseRefiner` and `Wan2.2 fastpath_graph`).
+3. **Automatic fallback for slim FA3 builds**: `fa3_supports_varlen()` inspects `flash_attn_config` (`FLASHATTENTION_DISABLE_VARLEN`) and falls back transparently to the tight-allocation path on wheels built without varlen support. Build FA3 with `FLASH_ATTENTION_DISABLE_VARLEN=FALSE` to activate the zero-recapture path.
+
+### Measured Results (SM90 Full 24-Layer Service, 3 Sessions / 76 Chunks + 12 Multi-Length Prompt Switches)
+
+| Layout (Full 24-Layer, 6 Caption Lengths `481–614`) | Post-Reset `ch=6` (Old → New) | 6 Consecutive Switch Chunks | Steady Median / P90 | Total Captures (Recaptures) | Fidelity (NaN-Tail Test) |
+| :--- | ---: | ---: | ---: | :---: | :---: |
+| **2-GPU `serial2` (LightVAE + Refiner FP8)** | `1,121.5 →` **`393.6 ms`** | **`414.8–419.4 ms`** | **`390.9 / 397.5 ms`** | **`1` (`0` recaptures)** | **`max_abs_diff = 0.0`** |
+| **4-GPU `serial4` (Full Wan2.2 `halo=3`)** | `585.6 →` **`348.5 ms`** | **`373.8–416.7 ms`** | **`350.8 / 354.2 ms`** | **`1` (`0` recaptures)** | **`max_abs_diff = 0.0`** |
+
+- **Pure CUDA Graph replay attention delta (72 calls = 24 layers × 3 steps vs tight `flash_attn_func`)**: **`+0.194 ms/chunk`** on 2-GPU (`H=16`), **`+0.442 ms/chunk`** on 4-GPU (`H=8`).
+
+---
+
 ## Realtime-Capable Deployment Matrix (H200 / SM90)
 
 | Recommended Use | Model | GPUs | Precision | Decoder | Total Mean / P90 | Headroom | Net VRAM/GPU | Quality Profile | Config |
